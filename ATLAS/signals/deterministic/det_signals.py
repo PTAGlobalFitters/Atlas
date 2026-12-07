@@ -119,10 +119,17 @@ def cw_delay_evolve_float64(toas, psr_pos, source_params, psr_phases, psr_dists)
     omega_p0 = (w0 * (1. + fac1 * p_dists*(1-cosMu))**(-3./8.))[:, None]
 
     # calculate time dependent phase
-    phase = phase0 + 1./32./mc53 * (w0**(-5./3.) - omega**(-5./3.))
+    # w0^(-5/3) - omega^(-5/3) cancels catastrophically when fac1 * t << 1 (small chirp mass),
+    # so it is written as the equal -w0^(-5/3) * expm1((5/8) * log1p(-fac1 * t)).
+    # Past merger (fac1 * t > 1) log1p returns NaN, as the power in omega does.
+    phase = phase0 - 1./32./mc53 * w0**(-5./3.) * jnp.expm1(5./8. * jnp.log1p(-fac1 * toas_copy))
 
+    # likewise for the pulsar term: with L = p_dists * (1 - cosMu),
+    # 1 - fac1 * tp = (1 + fac1 * L) * (1 - fac1 * t / (1 + fac1 * L)), so omega_p0^(-5/3) factors out
+    psr_factor = (1. + fac1 * p_dists*(1-cosMu))[:, None]
     phase_p = (phase0 + p_phases[:, None]
-                + 1./32./mc53 * (omega_p0**(-5./3.) - omega_p**(-5./3.)))
+                - 1./32./mc53 * omega_p0**(-5./3.)
+                * jnp.expm1(5./8. * jnp.log1p(-fac1 * toas_copy / psr_factor)))
 
     # define time dependent coefficients
     inc_factor = -0.5 * (3. + jnp.cos(2. * inc))
