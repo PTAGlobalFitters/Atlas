@@ -16,8 +16,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import yaml
 
-yaml = pytest.importorskip("yaml")
 pytest.importorskip("flax")
 pytest.importorskip("distrax")
 

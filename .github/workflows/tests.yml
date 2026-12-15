@@ -55,7 +55,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install "jax[cpu]" numpy scipy numpyro joblib \
-                                scikit-learn tqdm tqdm-joblib pytest
+                                scikit-learn tqdm tqdm-joblib pyyaml pytest
 
       - name: the likelihood core must import without jug, pint or tempo2
         run: |
