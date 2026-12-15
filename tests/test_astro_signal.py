@@ -779,7 +779,8 @@ def test_spectrum_outputs(setup):
     `gwb_log10_rho` maps an offset flow's y to log10 rho with NaN for rho = 0;
     `spectrum_summary` gives run_pandora's p_rho_zero and per-bin intervals;
     `flow_prior_log10_rho` draws theta from the parameter space with the fixed
-    values inserted and keeps those inside the box.
+    values inserted, keeps those inside the box, and draws one spectrum per
+    theta with its own key (so chunking does not change the draws).
 
     Arguments
     ------------------------------
@@ -817,6 +818,14 @@ def test_spectrum_outputs(setup):
     theta = ps.param_samples[:, [list(ps.param_names).index(n) for n in names]]
     theta[:, 0] = -2.5
     keep = (theta[:, 1] > 0.2) & (theta[:, 1] < 0.45)
-    want = gwb_log10_rho(np.asarray(named.sample(jax.random.key(4), (), jnp.asarray(theta[keep]))), named)
+    # one key per theta, split from the seed's key
+    keys = jax.random.split(jax.random.key(4), int(keep.sum()))
+    draws = jax.vmap(lambda k, th: named.sample(k, (), th))(keys, jnp.asarray(theta[keep]))
+    want = gwb_log10_rho(np.asarray(draws), named)
     assert 0 < keep.sum() < 300 and got.shape == (keep.sum(), F)
     assert np.array_equal(np.isnan(got), np.isnan(want)) and np.allclose(got, want, equal_nan=True)
+    # drawn in chunks of 7 thetas, the draws are the same
+    chunked = flow_prior_log10_rho(named, "PS_Pandora_Phenom", names, container, varied, lo, hi, 300, 4,
+                                   max_rows=7)
+    assert np.array_equal(np.isnan(chunked), np.isnan(got)) and np.allclose(chunked, got, equal_nan=True,
+                                                                             rtol=1e-13, atol=0)

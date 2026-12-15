@@ -214,4 +214,7 @@ notebooks/single_psr/
 
 # Large pulsar pickles produced by the demo notebooks
 notebooks/*.pkl
+
+# astro demo notebooks' training set, flows and chains
+notebooks/astro_demo/
 /bench/results

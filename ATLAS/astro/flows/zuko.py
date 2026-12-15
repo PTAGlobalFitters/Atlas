@@ -54,11 +54,13 @@ import zuko
 from tqdm.auto import trange
 
 from ATLAS.astro.flows.utils import (
+    MAX_ROWS,
     NF_TYPES,
     BatchSampler,
     HellingerMonitor,
     batched_histogram,
     hellinger,
+    sample_in_chunks,
 )
 
 __all__ = [
@@ -196,18 +198,29 @@ class FlowTrainer:
 
     @torch.no_grad()
     def _validation_samples(self, val_context, n_dim, ndraws):
-        """Flow samples laid out like the validation input: (n_ctx * n_dim, ndraws)."""
-        if val_context is None:
-            return self.flow().sample((ndraws,)).T.cpu().numpy()
-        out = np.empty((val_context.shape[0], n_dim, ndraws))
-        for ii in range(val_context.shape[0]):
-            out[ii] = self.flow(val_context[ii]).sample((ndraws,)).T.cpu().numpy()
-        return out.reshape(val_context.shape[0] * n_dim, ndraws)
+        """
+        Flow samples laid out like the validation input: (n_ctx * n_dim, ndraws).
+
+        Contexts are batched under ``self.val_max_rows`` samples per call, which
+        is halved on a GPU out-of-memory error and kept for the rest of training.
+        """
+        def draw(start, stop):
+            if val_context is None:
+                return self.flow().sample((ndraws,)).T[None].cpu().numpy()
+            # zuko returns (ndraws, m, n_dim) for m contexts
+            return self.flow(val_context[start:stop]).sample((ndraws,)).permute(1, 2, 0).cpu().numpy()
+
+        n_ctx = 1 if val_context is None else val_context.shape[0]
+        chunks, self.val_max_rows = sample_in_chunks(
+            draw, n_ctx, ndraws, self.val_max_rows,
+            is_oom=lambda exc: isinstance(exc, torch.OutOfMemoryError),
+            on_oom=torch.cuda.empty_cache)
+        return np.concatenate(chunks).reshape(n_ctx * n_dim, ndraws)
 
     def train(self, steps, batch_size, save_freq, mode="diagonal", repeat_input=False,
               repeat_context=False, validation=None, val_hist_bins=15, val_ndraws=100_000,
               hell_threshold=0.02, hell_q=0.158, patience=3, learning_rate=1e-4,
-              seed=None, plot=True, progress_bar=True):
+              seed=None, plot=True, progress_bar=True, val_max_rows=MAX_ROWS):
         """
         Run Adam on ``-mean(log p(x | c))`` (``NFMaker.train``).
 
@@ -236,6 +249,10 @@ class FlowTrainer:
             ``torch.manual_seed``, as in Pandora.
         plot : bool
             Write the Hellinger-distance plot ``Hell.pdf`` at each checkpoint.
+        val_max_rows : int
+            Most flow samples drawn in one call for validation; contexts are
+            batched up to it (ng20astromethods' ``max_rows``). It is halved on
+            a GPU out-of-memory error and kept for the rest of training.
 
         Returns
         -------
@@ -244,6 +261,7 @@ class FlowTrainer:
             ``hellinger``, ``ll``, ``ul``, ``decisions`` and ``stopped_at``
             (``None`` unless training stopped early).
         """
+        self.val_max_rows = val_max_rows
         sampler = BatchSampler(self.inputs, self.context, batch_size, mode=mode,
                                repeat_input=repeat_input, repeat_context=repeat_context,
                                rng=random.Random(seed))

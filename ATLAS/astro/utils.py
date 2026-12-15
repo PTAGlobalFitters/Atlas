@@ -101,7 +101,8 @@ def gwb_log10_rho(samples, flow):
     return out
 
 
-def flow_prior_log10_rho(flow, pspace, context_names, container, varied, lower, upper, n, seed):
+def flow_prior_log10_rho(flow, pspace, context_names, container, varied, lower, upper, n, seed,
+                         max_rows=None):
     """The flow prior on the spectrum, in log10 rho: one flow draw per theta.
 
     theta comes from ``n`` draws of the holodeck parameter space (a name or an
@@ -109,9 +110,15 @@ def flow_prior_log10_rho(flow, pspace, context_names, container, varied, lower, 
     of ``container`` inserted and kept only inside the varied parameters' box
     (``lower``, ``upper``), as run_pandora does.  With fixed parameters these
     are draws from the marginal, not the conditional, prior of the varied ones.
+
+    The flow is called on at most ``max_rows`` thetas at a time (default
+    ``ATLAS.astro.flows.utils.MAX_ROWS``), halved on an out-of-memory error, as
+    in ng20astromethods' ``sample_flow``.  Each theta has its own key, so the
+    draws do not depend on ``max_rows``.
     """
     import jax
     import jax.numpy as jnp
+    from ATLAS.astro.flows.utils import MAX_ROWS, is_jax_oom, sample_in_chunks
     from ATLAS.astro.priors import get_param_space
 
     if isinstance(pspace, str):
@@ -120,10 +127,17 @@ def flow_prior_log10_rho(flow, pspace, context_names, container, varied, lower, 
     theta = np.asarray(pspace.param_samples)[:, [names.index(nn) for nn in context_names]]
     fixed = np.setdiff1d(np.arange(len(context_names)), varied)
     theta[:, fixed] = np.asarray(container)[fixed]
-    inside = np.all((theta[:, varied] > lower) & (theta[:, varied] < upper), axis=1)
-    draws = flow.sample(jax.random.key(0 if seed is None else seed), (),
-                        jnp.asarray(theta[inside]))                  # (n_inside, F)
-    return gwb_log10_rho(np.asarray(draws), flow)
+    theta = jnp.asarray(theta[np.all((theta[:, varied] > lower) & (theta[:, varied] < upper), axis=1)])
+    keys = jax.random.split(jax.random.key(0 if seed is None else seed), theta.shape[0])
+    draw_one = jax.jit(jax.vmap(lambda key, th: flow.sample(key, (), th)))
+
+    def draw(start, stop):
+        return np.asarray(draw_one(keys[start:stop], theta[start:stop]))     # (stop - start, F)
+
+    chunks, _ = sample_in_chunks(draw, theta.shape[0], 1, MAX_ROWS if max_rows is None else max_rows,
+                                 is_oom=is_jax_oom)
+    draws = np.concatenate(chunks) if chunks else np.empty((0, flow.n_freqs))
+    return gwb_log10_rho(draws, flow)
 
 
 def spectrum_summary(post, prior=None):

@@ -40,12 +40,15 @@ from flax import nnx
 from tqdm.auto import trange
 
 from ATLAS.astro.flows.utils import (
+    MAX_ROWS,
     NF_TYPES,
     BatchSampler,
     HellingerMonitor,
     batched_histogram,
     gather,
     hellinger,
+    is_jax_oom,
+    sample_in_chunks,
 )
 
 __all__ = [
@@ -686,11 +689,14 @@ def _stack_indices(batches, which):
 
 
 @partial(nnx.jit, static_argnums=(3,))
-def _sample_rows(model, key, c, ndraws):
-    """``ndraws`` samples for each row of ``c`` (or unconditional): ``(rows, F, ndraws)``."""
+def _sample_rows(model, keys, c, ndraws):
+    """
+    ``ndraws`` samples for each row of ``c``, row ``i`` drawn with ``keys[i]``:
+    ``(rows, F, ndraws)``. With ``c=None``, unconditional samples from the
+    single key ``keys``: ``(1, F, ndraws)``.
+    """
     if c is None:
-        return model.sample(key, (ndraws,)).T[None]
-    keys = jax.random.split(key, c.shape[0])
+        return model.sample(keys, (ndraws,)).T[None]
     out = jax.vmap(lambda k, ci: model.sample(k, (ndraws,), jnp.broadcast_to(ci, (ndraws,) + ci.shape)))(keys, c)
     return jnp.swapaxes(out, 1, 2)
 
@@ -743,14 +749,35 @@ class FlaxFlowTrainer:
         return path
 
     def _validation_samples(self, val_context, ndraws):
+        """
+        Flow samples laid out like the validation input: (n_ctx * F, ndraws).
+
+        Contexts are batched under ``self.val_max_rows`` samples per call, which
+        is halved on an out-of-memory error and kept for the rest of training.
+        Each context has its own key, so the samples do not depend on the batching.
+        """
         self.key, key = jax.random.split(self.key)
-        out = _sample_rows(self.model, key, val_context, ndraws)
-        return np.asarray(out).reshape(-1, ndraws)
+        if val_context is None:
+            n_ctx = 1
+
+            def draw(start, stop):
+                return np.asarray(_sample_rows(self.model, key, None, ndraws))
+        else:
+            n_ctx = val_context.shape[0]
+            keys = jax.random.split(key, n_ctx)
+
+            def draw(start, stop):
+                return np.asarray(_sample_rows(self.model, keys[start:stop], val_context[start:stop],
+                                               ndraws))
+        chunks, self.val_max_rows = sample_in_chunks(draw, n_ctx, ndraws, self.val_max_rows,
+                                                     is_oom=is_jax_oom)
+        return np.concatenate(chunks).reshape(-1, ndraws)
 
     def train(self, steps, batch_size, save_freq, mode="diagonal", repeat_input=False,
               repeat_context=False, validation=None, val_hist_bins=15, val_ndraws=100_000,
               hell_threshold=0.02, hell_q=0.158, patience=3, learning_rate=1e-4,
-              seed=None, plot=True, progress_bar=True, steps_per_call=None):
+              seed=None, plot=True, progress_bar=True, steps_per_call=None,
+              val_max_rows=MAX_ROWS):
         """
         Adam on ``-mean(log p(x | c))``, with ``FlowTrainer.train``'s arguments and history.
 
@@ -766,8 +793,12 @@ class FlaxFlowTrainer:
         before the first checkpoint it raises. (The torch trainer drops only
         the failing step.)
 
+        Validation draws are batched under ``val_max_rows`` samples per call,
+        halved on an out-of-memory error, as in ``FlowTrainer.train``.
+
         The trained model is ``self.model``.
         """
+        self.val_max_rows = val_max_rows
         sampler = BatchSampler(self.inputs, self.context, batch_size, mode=mode,
                                repeat_input=repeat_input, repeat_context=repeat_context,
                                rng=random.Random(seed))

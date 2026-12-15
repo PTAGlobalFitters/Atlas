@@ -48,7 +48,9 @@ def train_astro_flow(training_set, save_dir, nf_type="rho|theta", B=5, val=None,
         ``device`` is ignored: JAX uses its default device).
     train_kwargs : dict, optional
         Further ``train`` arguments (``learning_rate``, ``seed``,
-        ``patience``, ...).
+        ``patience``, ``val_ndraws``, ...). ``val_max_rows`` caps the flow
+        samples drawn per call for validation; it is halved on an
+        out-of-memory error.
     backend : {'zuko', 'flax'}
         Train with torch (``ATLAS.astro.flows.zuko.FlowTrainer``) or JAX
         (``ATLAS.astro.flows.flax.FlaxFlowTrainer``).

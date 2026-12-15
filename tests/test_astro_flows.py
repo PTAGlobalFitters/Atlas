@@ -165,6 +165,51 @@ def test_hellinger_matches_validationhell(tmp_path):
     assert monitor.ll == vh.ll and monitor.ul == vh.ul
 
 
+def test_validation_samples_are_batched(data, tmp_path):
+    '''
+
+    The trainer draws validation samples for several contexts per flow call
+    (ng20astromethods' sample_flow), laid out like the validation input
+    (n_ctx * n_dim, ndraws), and a torch out-of-memory error halves
+    `val_max_rows` and retries.
+
+    Arguments
+    ------------------------------
+    data : tuple
+    	Module fixture (rho, theta).
+    tmp_path : pathlib.Path
+    	Trainer output directory.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    rho, theta = data
+    t = zf.FlowTrainer(rho, theta, str(tmp_path), 5, device=CPU, hidden_dims=HIDDEN)
+    val_c, nd = torch.as_tensor(theta[:5]), 40
+    t.val_max_rows = 2 * nd                          # two contexts per call
+    torch.manual_seed(3)
+    got = t._validation_samples(val_c, N_F, nd)
+    torch.manual_seed(3)
+    want = np.concatenate([t.flow(val_c[a:a + 2]).sample((nd,)).permute(1, 2, 0).numpy()
+                           for a in range(0, 5, 2)])
+    assert got.shape == (5 * N_F, nd) and np.array_equal(got, want.reshape(5 * N_F, nd))
+
+    flow, calls = t.flow, [0]
+
+    def flaky(*args):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return flow(*args)
+
+    t.flow, t.val_max_rows = flaky, 5 * nd
+    with pytest.warns(RuntimeWarning, match=f"max_rows = {5 * nd // 2}"):
+        out = t._validation_samples(val_c, N_F, nd)
+    assert t.val_max_rows == 5 * nd // 2 and out.shape == (5 * N_F, nd) and np.all(np.isfinite(out))
+
+
 # ---- evaluation wrapper -------------------------------------------------------------
 
 def _mapping(rng, p=N_P, f=N_F):

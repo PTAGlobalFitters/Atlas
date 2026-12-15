@@ -292,6 +292,111 @@ def test_scanned_chunks_match_single_steps(tmp_path):
             assert np.allclose(runs[name][1][k], v, rtol=1e-10, atol=1e-12), (name, k)
 
 
+# ---- batched validation sampling (ng20astromethods' sample_flow) --------------------------
+
+class _FakeOOM(Exception):
+    pass
+
+
+def test_sample_in_chunks():
+    '''
+
+    Contexts are drawn in chunks of max_rows // n_per_context; an out-of-memory
+    error halves max_rows (not below n_per_context) and retries, with a
+    warning; other errors pass through; a single context that does not fit raises.
+
+    Arguments
+    ------------------------------
+    None
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    from ATLAS.astro.flows.utils import sample_in_chunks
+
+    calls, cleared = [], []
+
+    def draw(a, b):
+        calls.append((a, b))
+        if (b - a) * 10 > 25:                       # more than 25 rows runs out of memory
+            raise _FakeOOM
+        return np.arange(a, b)
+
+    is_oom = lambda exc: isinstance(exc, _FakeOOM)  # noqa: E731
+    with pytest.warns(RuntimeWarning) as record:
+        out, cap = sample_in_chunks(draw, 7, 10, 80, is_oom, on_oom=lambda: cleared.append(1))
+    assert [str(w.message).rsplit(" ", 1)[-1] for w in record] == ["40", "20"]
+    assert cap == 20 and len(cleared) == 2
+    assert calls == [(0, 7), (0, 4), (0, 2), (2, 4), (4, 6), (6, 7)]
+    assert np.array_equal(np.concatenate(out), np.arange(7))
+
+    # nothing to shrink: the cap stays and every context is drawn in one call
+    out, cap = sample_in_chunks(lambda a, b: np.arange(a, b), 7, 10, 1000, is_oom)
+    assert cap == 1000 and len(out) == 1
+
+    def broken(a, b):
+        raise ValueError("not a memory error")
+
+    with pytest.raises(ValueError, match="not a memory error"):
+        sample_in_chunks(broken, 7, 10, 80, is_oom)
+    def always_oom(a, b):
+        raise _FakeOOM
+
+    # nothing fits: the cap stops at n_per_context = 30, then a single context raises
+    with pytest.warns(RuntimeWarning, match="max_rows = 30"), pytest.raises(RuntimeError, match="single"):
+        sample_in_chunks(always_oom, 7, 30, 60, is_oom)
+
+
+def test_flax_validation_samples_are_batched(tmp_path, monkeypatch):
+    '''
+
+    The JAX trainer's validation draws do not depend on how the contexts are
+    batched (each context has its own key), and an XLA out-of-memory error
+    halves `val_max_rows` and retries.
+
+    Arguments
+    ------------------------------
+    tmp_path : pathlib.Path
+    	Trainer output directory.
+    monkeypatch : pytest.MonkeyPatch
+    	Injects the out-of-memory error.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    from ATLAS.astro.flows.utils import MAX_ROWS
+
+    x, c, _ = _gaussian_data(500, 3)
+    t = ff.FlaxFlowTrainer(x, c, str(tmp_path), 5, seed=1,
+                           arch_kwargs=dict(bins=4, hidden_features=[8], transforms=2))
+    val_c = jnp.asarray(np.random.default_rng(0).uniform(-2, 2, size=(5, 1)))
+
+    def run(max_rows):
+        t.key, t.val_max_rows = jax.random.key(7), max_rows
+        return t._validation_samples(val_c, 50)
+
+    full = run(MAX_ROWS)
+    assert full.shape == (5 * 2, 50)
+    assert np.allclose(run(100), full, rtol=1e-12, atol=1e-12)          # chunks of two contexts
+
+    real, count = ff._sample_rows, [0]
+
+    def flaky(*args):
+        count[0] += 1
+        if count[0] == 1:
+            raise jax.errors.JaxRuntimeError("RESOURCE_EXHAUSTED: Out of memory while trying to allocate")
+        return real(*args)
+
+    monkeypatch.setattr(ff, "_sample_rows", flaky)
+    with pytest.warns(RuntimeWarning, match="max_rows = 125"):
+        out = run(250)
+    assert t.val_max_rows == 125 and np.allclose(out, full, rtol=1e-12, atol=1e-12)
+
+
 def _small_set(n_draws=10, n_real=60, seed=0):
     rng = np.random.default_rng(seed)
     params = rng.normal(size=(n_draws, P)) + np.array([3.0, -2.5])
