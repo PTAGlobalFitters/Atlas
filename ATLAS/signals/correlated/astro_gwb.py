@@ -190,6 +190,8 @@ class AstroGWB(Correlated):
         # name keys -> context indices
         fixed_astro = {(names.index(k) if isinstance(k, str) else int(k)): v
                        for k, v in fixed_astro.items()}
+        if any(i < 0 or i >= self.n_astro for i in fixed_astro):
+            raise ValueError(f"fixed_astro indices must be in [0, {self.n_astro})")
         container = np.zeros(self.n_astro)
         for i, v in fixed_astro.items():
             container[i] = v
