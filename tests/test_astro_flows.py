@@ -1,4 +1,4 @@
-"""Flow training and evaluation (zuko_flows.py, astro.train_astro_flow) against Pandora.
+"""Flow training and evaluation (zuko_flows.py, train.train_astro_flow) against Pandora.
 
 The reference is Pandora's own ``pandora.nf_dist`` (NFMaker, DataSplitter,
 ValidationHell, NFastroinference) plus the notebook training loop copied into
@@ -20,9 +20,9 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("zuko")
 nf_dist = pytest.importorskip("pandora.nf_dist")
 
-from ATLAS.experimental import astro  # noqa: E402
-from ATLAS.experimental import flow_utils as fu  # noqa: E402
-from ATLAS.experimental import zuko_flows as zf  # noqa: E402
+from ATLAS.astro.flows import train, trainset  # noqa: E402
+from ATLAS.astro.flows import utils as fu  # noqa: E402
+from ATLAS.astro.flows import zuko as zf  # noqa: E402
 from tests.pandora_reference import notebook_flow  # noqa: E402
 
 pytestmark = pytest.mark.astro
@@ -46,7 +46,7 @@ def physical_set():
     rng = np.random.default_rng(1)
     params = rng.normal(size=(N_DRAWS, N_P)) + np.array([3.0, -2.5])
     rho = -8 + 0.3 * rng.normal(size=(N_DRAWS, N_REAL, N_F)) + 0.1 * params[:, None, :1]
-    return astro.TrainingSet(params=params, log10_rho=rho, param_names=["a", "b"])
+    return trainset.TrainingSet(params=params, log10_rho=rho, param_names=["a", "b"])
 
 
 def _state_equal(a, b):
@@ -57,13 +57,13 @@ def _state_equal(a, b):
 # ---- splitting and batches ---------------------------------------------------------
 
 def test_split_matches_datasplitter(physical_set):
-    train, val = physical_set.split(4, 6, seeds=(3, 7))
+    train_set, val = physical_set.split(4, 6, seeds=(3, 7))
     p_train, p_val = nf_dist.DataSplitter.splitter_mesh(physical_set.log10_rho,
                                                          np.array([4, 6]), (3, 7))
     q_train, q_val = nf_dist.DataSplitter.splitter(physical_set.params, 4, 3)
-    assert np.array_equal(train.log10_rho, p_train) and np.array_equal(val.log10_rho, p_val)
-    assert np.array_equal(train.params, q_train) and np.array_equal(val.params, q_val)
-    assert set(train.draw_indices).isdisjoint(val.draw_indices)
+    assert np.array_equal(train_set.log10_rho, p_train) and np.array_equal(val.log10_rho, p_val)
+    assert np.array_equal(train_set.params, q_train) and np.array_equal(val.params, q_val)
+    assert set(train_set.draw_indices).isdisjoint(val.draw_indices)
 
 
 def _nfmaker(inputs, context, tmp_path, **kw):
@@ -165,6 +165,51 @@ def test_hellinger_matches_validationhell(tmp_path):
     assert monitor.ll == vh.ll and monitor.ul == vh.ul
 
 
+def test_validation_samples_are_batched(data, tmp_path):
+    '''
+
+    The trainer draws validation samples for several contexts per flow call
+    (ng20astromethods' sample_flow), laid out like the validation input
+    (n_ctx * n_dim, ndraws), and a torch out-of-memory error halves
+    `val_max_rows` and retries.
+
+    Arguments
+    ------------------------------
+    data : tuple
+    	Module fixture (rho, theta).
+    tmp_path : pathlib.Path
+    	Trainer output directory.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    rho, theta = data
+    t = zf.FlowTrainer(rho, theta, str(tmp_path), 5, device=CPU, hidden_dims=HIDDEN)
+    val_c, nd = torch.as_tensor(theta[:5]), 40
+    t.val_max_rows = 2 * nd                          # two contexts per call
+    torch.manual_seed(3)
+    got = t._validation_samples(val_c, N_F, nd)
+    torch.manual_seed(3)
+    want = np.concatenate([t.flow(val_c[a:a + 2]).sample((nd,)).permute(1, 2, 0).numpy()
+                           for a in range(0, 5, 2)])
+    assert got.shape == (5 * N_F, nd) and np.array_equal(got, want.reshape(5 * N_F, nd))
+
+    flow, calls = t.flow, [0]
+
+    def flaky(*args):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return flow(*args)
+
+    t.flow, t.val_max_rows = flaky, 5 * nd
+    with pytest.warns(RuntimeWarning, match=f"max_rows = {5 * nd // 2}"):
+        out = t._validation_samples(val_c, N_F, nd)
+    assert t.val_max_rows == 5 * nd // 2 and out.shape == (5 * N_F, nd) and np.all(np.isfinite(out))
+
+
 # ---- evaluation wrapper -------------------------------------------------------------
 
 def _mapping(rng, p=N_P, f=N_F):
@@ -231,6 +276,10 @@ def test_from_pandora_pickles(tmp_path, payload):
     loaded.save(str(tmp_path / "saved"))
     again = zf.ZukoAstroFlow.load(str(tmp_path / "saved"))
     assert np.array_equal(again.log_prob(rho, theta), direct.log_prob(rho, theta))
+    # a loaded flow's metadata (which records its source) can be passed back in
+    reloaded = zf.ZukoAstroFlow.from_pandora(path, str(tmp_path / "x_mapping_data.npy.npz"),
+                                             metadata=loaded.metadata)
+    assert reloaded.metadata["source"] == os.path.abspath(path)
     if payload == "nfmaker":
         torch.save([flow, 4], path)
         with pytest.raises(ValueError, match="B=4"):
@@ -280,10 +329,10 @@ def _end_to_end(tmp_path, device, nf_type="rho|theta"):
     from holodeck.constants import YR
 
     holodeck.log.setLevel(logging.WARNING)
-    ps = astro.pandora_phenom_param_space(nsamples=8, sam_shape=10, seed=0)
-    ts = astro.generate_training_set(ps, str(tmp_path / "set"), 20 * YR, n_real=60, seed=0)
+    ps = trainset.pandora_phenom_param_space(nsamples=8, sam_shape=10, seed=0)
+    ts = trainset.generate_training_set(ps, str(tmp_path / "set"), 20 * YR, n_real=60, seed=0)
     out = str(tmp_path / "flow")
-    flow, hist = astro.train_astro_flow(
+    flow, hist = train.train_astro_flow(
         ts, out, nf_type=nf_type, val=(2, 10) if nf_type != "theta|rho" else None,
         steps=300, batch_size=32, save_freq=100, mode="flat", device=device,
         hidden_dims=HIDDEN, train_kwargs=dict(learning_rate=3e-3, seed=0, val_ndraws=2000,
@@ -292,7 +341,7 @@ def _end_to_end(tmp_path, device, nf_type="rho|theta"):
     reloaded = zf.ZukoAstroFlow.load(out, device=device)
     rho, theta = ts.log10_rho[:, 0], ts.params
     assert np.array_equal(reloaded.log_prob(rho, theta), flow.log_prob(rho, theta))
-    assert reloaded.metadata["param_names"] == list(astro.PANDORA_PHENOM_PARAM_NAMES)
+    assert reloaded.metadata["param_names"] == list(trainset.PANDORA_PHENOM_PARAM_NAMES)
     ckpt = zf.ZukoAstroFlow.load(out, device=device, state="flow_299steps.pt")
     assert np.array_equal(ckpt.log_prob(rho, theta), flow.log_prob(rho, theta))
     if nf_type != "theta|rho":

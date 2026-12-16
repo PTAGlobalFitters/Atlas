@@ -1,7 +1,7 @@
 """
 Differentiable conditional normalizing flows for astro inference (flax NNX, distrax, optax).
 
-The JAX counterpart of ``zuko_flows.py``: the same flows, written so they can
+The JAX counterpart of ``ATLAS.astro.flows.zuko``: the same flows, written so they can
 be jitted, vmapped and differentiated, and so dropped into numpyro models.
 Two architectures are available:
 
@@ -16,9 +16,9 @@ Two architectures are available:
   conditioners start at zero, so an untrained flow is its base distribution.
 
 :class:`FlaxAstroFlow` works in physical units, mirroring
-``zuko_flows.ZukoAstroFlow``; :class:`FlowDistribution` wraps it as a numpyro
+``ATLAS.astro.flows.zuko.ZukoAstroFlow``; :class:`FlowDistribution` wraps it as a numpyro
 distribution; :class:`FlaxFlowTrainer` trains either architecture with optax,
-drawing the same batches as the zuko trainer (``flow_utils.BatchSampler``)
+drawing the same batches as the zuko trainer (``ATLAS.astro.flows.utils.BatchSampler``)
 but gathering them on the device and running the steps between checkpoints
 as one ``lax.scan`` (Pelargir's training loop), so GPU training is not bound
 by per-step dispatch.
@@ -39,13 +39,16 @@ import optax
 from flax import nnx
 from tqdm.auto import trange
 
-from ATLAS.experimental.flow_utils import (
+from ATLAS.astro.flows.utils import (
+    MAX_ROWS,
     NF_TYPES,
     BatchSampler,
     HellingerMonitor,
     batched_histogram,
     gather,
     hellinger,
+    is_jax_oom,
+    sample_in_chunks,
 )
 
 __all__ = [
@@ -282,7 +285,7 @@ class ZukoNSF(nnx.Module):
     @classmethod
     def from_zuko(cls, nsf):
         """Copy a zuko ``NSF`` (with coupling transforms) into a :class:`ZukoNSF`."""
-        from ATLAS.experimental.zuko_flows import _flow_architecture
+        from ATLAS.astro.flows.zuko import _flow_architecture
 
         arch = _flow_architecture(nsf)
         model = cls(arch["n_features"], arch["n_context"], bins=arch["bins"],
@@ -456,7 +459,10 @@ class FlaxAstroFlow:
     n_params : int
         Number of astrophysical parameters.
     metadata : dict, optional
-        ``param_names``, ``f_conv``, ``tspan``, ...
+        ``param_names``, ``f_conv``, ``tspan``, ... An offset-mode flow
+        (``zero_handling='offset'``, ng20astromethods) models
+        ``y = log10(rho + rho_offset)``; it is evaluated and sampled in that
+        variable, which ``AstroGWB`` samples directly.
 
     ``log_prob`` and ``sample`` are plain JAX: they work under ``jax.jit``,
     ``jax.grad`` and ``jax.vmap``, and inside numpyro models.
@@ -592,7 +598,7 @@ class FlaxAstroFlow:
 
     @classmethod
     def from_zuko(cls, zuko_flow):
-        """Convert a ``zuko_flows.ZukoAstroFlow`` (e.g. from ``ZukoAstroFlow.from_pandora``)."""
+        """Convert a ``ATLAS.astro.flows.zuko.ZukoAstroFlow`` (e.g. from ``ZukoAstroFlow.from_pandora``)."""
         meta = {k: v for k, v in zuko_flow.metadata.items()}
         return cls(ZukoNSF.from_zuko(zuko_flow.flow), zuko_flow.nf_type, zuko_flow.mapping,
                    zuko_flow.n_params, metadata=meta)
@@ -683,18 +689,21 @@ def _stack_indices(batches, which):
 
 
 @partial(nnx.jit, static_argnums=(3,))
-def _sample_rows(model, key, c, ndraws):
-    """``ndraws`` samples for each row of ``c`` (or unconditional): ``(rows, F, ndraws)``."""
+def _sample_rows(model, keys, c, ndraws):
+    """
+    ``ndraws`` samples for each row of ``c``, row ``i`` drawn with ``keys[i]``:
+    ``(rows, F, ndraws)``. With ``c=None``, unconditional samples from the
+    single key ``keys``: ``(1, F, ndraws)``.
+    """
     if c is None:
-        return model.sample(key, (ndraws,)).T[None]
-    keys = jax.random.split(key, c.shape[0])
+        return model.sample(keys, (ndraws,)).T[None]
     out = jax.vmap(lambda k, ci: model.sample(k, (ndraws,), jnp.broadcast_to(ci, (ndraws,) + ci.shape)))(keys, c)
     return jnp.swapaxes(out, 1, 2)
 
 
 class FlaxFlowTrainer:
     """
-    Train a flax flow on normalized samples (``zuko_flows.FlowTrainer`` in JAX).
+    Train a flax flow on normalized samples (``ATLAS.astro.flows.zuko.FlowTrainer`` in JAX).
 
     Parameters
     ----------
@@ -740,14 +749,35 @@ class FlaxFlowTrainer:
         return path
 
     def _validation_samples(self, val_context, ndraws):
+        """
+        Flow samples laid out like the validation input: (n_ctx * F, ndraws).
+
+        Contexts are batched under ``self.val_max_rows`` samples per call, which
+        is halved on an out-of-memory error and kept for the rest of training.
+        Each context has its own key, so the samples do not depend on the batching.
+        """
         self.key, key = jax.random.split(self.key)
-        out = _sample_rows(self.model, key, val_context, ndraws)
-        return np.asarray(out).reshape(-1, ndraws)
+        if val_context is None:
+            n_ctx = 1
+
+            def draw(start, stop):
+                return np.asarray(_sample_rows(self.model, key, None, ndraws))
+        else:
+            n_ctx = val_context.shape[0]
+            keys = jax.random.split(key, n_ctx)
+
+            def draw(start, stop):
+                return np.asarray(_sample_rows(self.model, keys[start:stop], val_context[start:stop],
+                                               ndraws))
+        chunks, self.val_max_rows = sample_in_chunks(draw, n_ctx, ndraws, self.val_max_rows,
+                                                     is_oom=is_jax_oom)
+        return np.concatenate(chunks).reshape(-1, ndraws)
 
     def train(self, steps, batch_size, save_freq, mode="diagonal", repeat_input=False,
               repeat_context=False, validation=None, val_hist_bins=15, val_ndraws=100_000,
               hell_threshold=0.02, hell_q=0.158, patience=3, learning_rate=1e-4,
-              seed=None, plot=True, progress_bar=True, steps_per_call=None):
+              seed=None, plot=True, progress_bar=True, steps_per_call=None,
+              val_max_rows=MAX_ROWS):
         """
         Adam on ``-mean(log p(x | c))``, with ``FlowTrainer.train``'s arguments and history.
 
@@ -763,8 +793,12 @@ class FlaxFlowTrainer:
         before the first checkpoint it raises. (The torch trainer drops only
         the failing step.)
 
+        Validation draws are batched under ``val_max_rows`` samples per call,
+        halved on an out-of-memory error, as in ``FlowTrainer.train``.
+
         The trained model is ``self.model``.
         """
+        self.val_max_rows = val_max_rows
         sampler = BatchSampler(self.inputs, self.context, batch_size, mode=mode,
                                repeat_input=repeat_input, repeat_context=repeat_context,
                                rng=random.Random(seed))

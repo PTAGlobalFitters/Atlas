@@ -8,6 +8,7 @@ from identical initial weights and batches.
 """
 import copy
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -19,8 +20,9 @@ import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 from flax import nnx  # noqa: E402
 
-from ATLAS.experimental import astro  # noqa: E402
-from ATLAS.experimental import flax_flows as ff  # noqa: E402
+import ATLAS.astro.flows as flows_pkg  # noqa: E402
+from ATLAS.astro.flows import load_astro_flow, train, trainset  # noqa: E402
+from ATLAS.astro.flows import flax as ff  # noqa: E402
 
 pytestmark = pytest.mark.astro
 
@@ -160,6 +162,48 @@ def test_flow_distribution():
     assert np.all(np.abs(nuts.mean(0) - direct.mean(0)) < 4 * se)
 
 
+# ---- offset-mode flows (ng20astromethods zero_handling='offset') -------------------------------
+
+C_OFF = 10.0 ** -8.5
+
+
+def _with_meta(flow, **meta):
+    return ff.FlaxAstroFlow(flow.model, flow.nf_type, flow.mapping, flow.n_params,
+                            metadata=dict(flow.metadata, **meta))
+
+
+def test_offset_metadata_leaves_the_flow_alone(tmp_path):
+    """Offset-mode flows are evaluated and sampled in their own variable y = log10(rho + c),
+    as ng20astromethods' run_pandora does: the zero-handling metadata changes nothing in the
+    flow (AstroGWB samples y), and it survives saving and loading."""
+    flow = _flow()
+    off = _with_meta(flow, zero_handling="offset", rho_offset=C_OFF, slab_dex=0.30103,
+                     slab_shape="truncnorm")
+    rho, theta = _points(flow)
+    assert np.array_equal(off.log_prob(rho, theta), flow.log_prob(rho, theta))
+    key = jax.random.key(2)
+    assert np.array_equal(off.sample(key, (5,), theta[0]), flow.sample(key, (5,), theta[0]))
+    off.save(str(tmp_path))
+    again = load_astro_flow(str(tmp_path))
+    assert isinstance(again, ff.FlaxAstroFlow)
+    assert {k: again.metadata[k] for k in ("zero_handling", "rho_offset", "slab_dex")} == \
+        dict(zero_handling="offset", rho_offset=C_OFF, slab_dex=0.30103)
+    assert np.array_equal(again.log_prob(rho, theta), off.log_prob(rho, theta))
+
+
+def test_load_astro_flow_errors(tmp_path, monkeypatch):
+    with pytest.raises(FileNotFoundError, match="neither"):
+        load_astro_flow(str(tmp_path))
+    with pytest.raises(ValueError, match="both pickle and mapping"):
+        load_astro_flow(mapping="m.npz")
+    # a torch-backed format without torch: the zuko module cannot be imported
+    np.savez(str(tmp_path / "transform_data.npz"), B=5.0)
+    monkeypatch.setitem(sys.modules, "ATLAS.astro.flows.zuko", None)
+    monkeypatch.delattr(flows_pkg, "zuko", raising=False)
+    with pytest.raises(ImportError, match="torch and zuko"):
+        load_astro_flow(str(tmp_path))
+
+
 # ---- training ---------------------------------------------------------------------------------
 
 def _gaussian_data(n, seed):
@@ -214,7 +258,7 @@ def test_nonfinite_loss_recovery(tmp_path, monkeypatch):
 def test_indices_then_gather_equals_call(mode, xp):
     import random
 
-    from ATLAS.experimental.flow_utils import BatchSampler, gather
+    from ATLAS.astro.flows.utils import BatchSampler, gather
 
     rng = np.random.default_rng(0)
     arr = (lambda a: a) if xp == "numpy" else jnp.asarray
@@ -248,13 +292,119 @@ def test_scanned_chunks_match_single_steps(tmp_path):
             assert np.allclose(runs[name][1][k], v, rtol=1e-10, atol=1e-12), (name, k)
 
 
+# ---- batched validation sampling (ng20astromethods' sample_flow) --------------------------
+
+class _FakeOOM(Exception):
+    pass
+
+
+def test_sample_in_chunks():
+    '''
+
+    Contexts are drawn in chunks of max_rows // n_per_context; an out-of-memory
+    error halves max_rows (not below n_per_context) and retries, with a
+    warning; other errors pass through; a single context that does not fit raises.
+
+    Arguments
+    ------------------------------
+    None
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    from ATLAS.astro.flows.utils import sample_in_chunks
+
+    calls, cleared = [], []
+
+    def draw(a, b):
+        calls.append((a, b))
+        if (b - a) * 10 > 25:                       # more than 25 rows runs out of memory
+            raise _FakeOOM
+        return np.arange(a, b)
+
+    is_oom = lambda exc: isinstance(exc, _FakeOOM)  # noqa: E731
+    with pytest.warns(RuntimeWarning) as record:
+        out, cap = sample_in_chunks(draw, 7, 10, 80, is_oom, on_oom=lambda: cleared.append(1))
+    assert [str(w.message).rsplit(" ", 1)[-1] for w in record] == ["40", "20"]
+    assert cap == 20 and len(cleared) == 2
+    assert calls == [(0, 7), (0, 4), (0, 2), (2, 4), (4, 6), (6, 7)]
+    assert np.array_equal(np.concatenate(out), np.arange(7))
+
+    # nothing to shrink: the cap stays and every context is drawn in one call
+    out, cap = sample_in_chunks(lambda a, b: np.arange(a, b), 7, 10, 1000, is_oom)
+    assert cap == 1000 and len(out) == 1
+
+    def broken(a, b):
+        raise ValueError("not a memory error")
+
+    with pytest.raises(ValueError, match="not a memory error"):
+        sample_in_chunks(broken, 7, 10, 80, is_oom)
+    def always_oom(a, b):
+        raise _FakeOOM
+
+    # nothing fits: the cap stops at n_per_context = 30, then a single context raises
+    with pytest.warns(RuntimeWarning, match="max_rows = 30"), pytest.raises(RuntimeError, match="single"):
+        sample_in_chunks(always_oom, 7, 30, 60, is_oom)
+
+
+def test_flax_validation_samples_are_batched(tmp_path, monkeypatch):
+    '''
+
+    The JAX trainer's validation draws do not depend on how the contexts are
+    batched (each context has its own key), and an XLA out-of-memory error
+    halves `val_max_rows` and retries.
+
+    Arguments
+    ------------------------------
+    tmp_path : pathlib.Path
+    	Trainer output directory.
+    monkeypatch : pytest.MonkeyPatch
+    	Injects the out-of-memory error.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    from ATLAS.astro.flows.utils import MAX_ROWS
+
+    x, c, _ = _gaussian_data(500, 3)
+    t = ff.FlaxFlowTrainer(x, c, str(tmp_path), 5, seed=1,
+                           arch_kwargs=dict(bins=4, hidden_features=[8], transforms=2))
+    val_c = jnp.asarray(np.random.default_rng(0).uniform(-2, 2, size=(5, 1)))
+
+    def run(max_rows):
+        t.key, t.val_max_rows = jax.random.key(7), max_rows
+        return t._validation_samples(val_c, 50)
+
+    full = run(MAX_ROWS)
+    assert full.shape == (5 * 2, 50)
+    assert np.allclose(run(100), full, rtol=1e-12, atol=1e-12)          # chunks of two contexts
+
+    real, count = ff._sample_rows, [0]
+
+    def flaky(*args):
+        count[0] += 1
+        if count[0] == 1:
+            raise jax.errors.JaxRuntimeError("RESOURCE_EXHAUSTED: Out of memory while trying to allocate")
+        return real(*args)
+
+    monkeypatch.setattr(ff, "_sample_rows", flaky)
+    with pytest.warns(RuntimeWarning, match="max_rows = 125"):
+        out = run(250)
+    assert t.val_max_rows == 125 and np.allclose(out, full, rtol=1e-12, atol=1e-12)
+
+
 def _small_set(n_draws=10, n_real=60, seed=0):
     rng = np.random.default_rng(seed)
     params = rng.normal(size=(n_draws, P)) + np.array([3.0, -2.5])
     rho = (-8 + 0.3 * rng.normal(size=(n_draws, n_real, F))
            + 0.2 * params[:, None, :1] - 0.1 * np.arange(F))
-    return astro.TrainingSet(params=params, log10_rho=rho, param_names=["a", "b"],
-                             f_conv=np.arange(1, F + 1) / 1e9, tspan=1e9)
+    return trainset.TrainingSet(params=params, log10_rho=rho, param_names=["a", "b"],
+                             f_conv=np.arange(1, F + 1) / 1e9, tspan=1e9,
+                             metadata=dict(param_space="PS_Test"))
 
 
 @pytest.mark.parametrize("arch", ["zuko_nsf", "coupling_rqs"])
@@ -263,7 +413,7 @@ def test_train_astro_flow_flax_end_to_end(tmp_path, arch):
     out = str(tmp_path / "flow")
     kwargs = (dict(hidden_dims=[16, 16]) if arch == "zuko_nsf" else
               dict(arch_kwargs=dict(num_layers=3, hidden_sizes=[16, 16], num_bins=6)))
-    flow, hist = astro.train_astro_flow(
+    flow, hist = train.train_astro_flow(
         ts, out, val=(2, 10), steps=300, batch_size=64, save_freq=100, mode="flat",
         backend="flax", architecture=arch,
         train_kwargs=dict(learning_rate=3e-3, seed=0, val_ndraws=2000, progress_bar=False,
@@ -275,6 +425,7 @@ def test_train_astro_flow_flax_end_to_end(tmp_path, arch):
     reloaded = ff.FlaxAstroFlow.load(out)
     assert np.array_equal(reloaded.log_prob(rho, theta), flow.log_prob(rho, theta))
     assert reloaded.metadata["param_names"] == ["a", "b"]
+    assert reloaded.metadata["param_space"] == "PS_Test"
     ckpt = ff.FlaxAstroFlow.load(out, params="flow_299steps.npz")
     assert np.array_equal(ckpt.log_prob(rho, theta), flow.log_prob(rho, theta))
 
@@ -293,18 +444,18 @@ def test_architectures_reach_similar_fits(tmp_path):
     from holodeck.constants import YR
 
     holodeck.log.setLevel(logging.WARNING)
-    ps = astro.pandora_phenom_param_space(nsamples=24, sam_shape=10, seed=0)
-    ts = astro.generate_training_set(ps, str(tmp_path / "set"), 20 * YR, n_real=200, seed=0)
+    ps = trainset.pandora_phenom_param_space(nsamples=24, sam_shape=10, seed=0)
+    ts = trainset.generate_training_set(ps, str(tmp_path / "set"), 20 * YR, n_real=200, seed=0)
 
     def subset(sl):
-        return astro.TrainingSet(params=ts.params, log10_rho=np.asarray(ts.log10_rho)[:, sl],
+        return trainset.TrainingSet(params=ts.params, log10_rho=np.asarray(ts.log10_rho)[:, sl],
                                  param_names=ts.param_names, f_conv=ts.f_conv, tspan=ts.tspan)
 
-    train, held = subset(slice(0, 150)), subset(slice(150, 200))
+    train_set, held = subset(slice(0, 150)), subset(slice(150, 200))
     nll = {}
     for arch, kw in [("zuko_nsf", dict(bins=8, hidden_features=[64, 64], transforms=3)),
                      ("coupling_rqs", dict(num_layers=4, hidden_sizes=[64, 64], num_bins=8))]:
-        flow, _ = astro.train_astro_flow(train, str(tmp_path / arch), steps=3000, batch_size=256,
+        flow, _ = train.train_astro_flow(train_set, str(tmp_path / arch), steps=3000, batch_size=256,
                                          save_freq=1000, mode="flat", backend="flax",
                                          architecture=arch, arch_kwargs=kw, seed=1,
                                          train_kwargs=dict(learning_rate=2e-3, seed=0,
@@ -320,7 +471,7 @@ def test_architectures_reach_similar_fits(tmp_path):
 def _zuko():
     torch = pytest.importorskip("torch")
     pytest.importorskip("zuko")
-    from ATLAS.experimental import zuko_flows as zf
+    from ATLAS.astro.flows import zuko as zf
     return torch, zf
 
 
@@ -380,6 +531,98 @@ def test_from_zuko_astro_flow(nf_type):
     assert np.allclose(flow.log_prob(rho, th), zflow.log_prob(np.asarray(rho), th),
                        rtol=1e-12, atol=1e-11)
     assert flow.metadata["param_names"] == ["a", "b"]
+
+
+def test_offset_metadata_leaves_the_zuko_flow_alone():
+    torch, zf = _zuko()
+    torch.manual_seed(1)
+    nsf = zf.make_zuko_flow(F, P, hidden_features=[16, 16])
+    plain = zf.ZukoAstroFlow(nsf, "rho|theta", _mapping(1), P)
+    off = zf.ZukoAstroFlow(nsf, "rho|theta", _mapping(1), P,
+                           metadata=dict(zero_handling="offset", rho_offset=C_OFF, slab_dex=0.3))
+    rho, theta = (np.asarray(a) for a in _points(ff.FlaxAstroFlow.from_zuko(plain)))
+    assert np.array_equal(off.log_prob(rho, theta), plain.log_prob(rho, theta))
+    assert np.array_equal(off.sample(50, theta[0], seed=3), plain.sample(50, theta[0], seed=3))
+    flow = ff.FlaxAstroFlow.from_zuko(off)
+    assert flow.metadata["zero_handling"] == "offset" and flow.metadata["slab_dex"] == 0.3
+    assert np.allclose(flow.log_prob(rho, theta), off.log_prob(rho, theta), rtol=1e-12, atol=1e-10)
+
+
+def _ng20_dir(path, zero_handling="drop", context_first=True, slab=True):
+    """An ng20astromethods flow directory: torch.save([flow]) plus transform_data.npz
+    (``slab=False``: saved before the zero slab, without slab_dex / slab_shape)."""
+    torch, zf = _zuko()
+    torch.manual_seed(3)
+    nsf = zf.make_zuko_flow(F, P, hidden_features=[16, 16])
+    mapping = _mapping(3)
+    torch.save([nsf], os.path.join(path, "zuko_flow.pkl"))
+    ast, rho = (np.arange(P), np.arange(P, P + F)) if context_first else (np.arange(F, F + P), np.arange(F))
+    np.savez(os.path.join(path, "transform_data.npz"), B=5.0, mean=mapping["mean"],
+             half_range=mapping["half_range"], ast_param_idxs=ast, rho_idxs=rho,
+             context_param_names=np.array(["a", "b"]), marginalized_param_names=np.array([], dtype=str),
+             fobs=np.arange(1, F + 1) / 1e9, tspan=1e9, n_freqs=F, zero_handling=zero_handling,
+             rho_offset=C_OFF, pspace_class="PS_Test",
+             **(dict(slab_dex=0.30103 if zero_handling == "offset" else 0.0, slab_shape="truncnorm")
+                if slab else {}))
+    return nsf, mapping
+
+
+@pytest.mark.parametrize("zero_handling", ["drop", "offset"])
+def test_load_ng20_flow(tmp_path, zero_handling):
+    torch, zf = _zuko()
+    nsf, mapping = _ng20_dir(str(tmp_path), zero_handling)
+    flow = load_astro_flow(str(tmp_path))
+    assert isinstance(flow, zf.ZukoAstroFlow)
+    meta = flow.metadata
+    assert meta["param_names"] == ["a", "b"] and meta["param_space"] == "PS_Test"
+    assert np.allclose(meta["f_conv"], np.arange(1, F + 1) / 1e9, rtol=0, atol=0)
+    assert meta["tspan"] == 1e9 and meta["zero_handling"] == zero_handling
+    assert meta["marginalized_param_names"] == [] and meta["rho_offset"] == C_OFF
+    assert meta["slab_dex"] == (0.30103 if zero_handling == "offset" else 0.0)
+    assert meta["slab_shape"] == "truncnorm"
+
+    direct = zf.ZukoAstroFlow(nsf, "rho|theta", mapping, P)
+    rho, theta = (np.asarray(a) for a in _points(ff.FlaxAstroFlow.from_zuko(direct)))
+    assert np.array_equal(flow.log_prob(rho, theta), direct.log_prob(rho, theta))
+
+    flow.save(str(tmp_path / "saved"))
+    again = load_astro_flow(str(tmp_path / "saved"))
+    assert isinstance(again, zf.ZukoAstroFlow) and again.metadata["slab_dex"] == meta["slab_dex"]
+    assert np.array_equal(again.log_prob(rho, theta), flow.log_prob(rho, theta))
+    converted = ff.FlaxAstroFlow.from_zuko(flow)
+    assert np.allclose(converted.log_prob(rho, theta), flow.log_prob(rho, theta), rtol=1e-12, atol=1e-10)
+
+
+def test_load_ng20_flow_saved_before_the_slab(tmp_path):
+    """No slab_dex / slab_shape in the file: nothing is invented (AstroGWB reads it as 0 and raises)."""
+    _ng20_dir(str(tmp_path), "offset", slab=False)
+    meta = load_astro_flow(str(tmp_path)).metadata
+    assert meta["zero_handling"] == "offset" and "slab_dex" not in meta and "slab_shape" not in meta
+
+
+def test_load_ng20_flow_needs_context_first(tmp_path):
+    _ng20_dir(str(tmp_path), context_first=False)
+    with pytest.raises(ValueError, match="context parameters first"):
+        load_astro_flow(str(tmp_path))
+
+
+def test_load_pandora_nfmaker_flow(tmp_path):
+    torch, zf = _zuko()
+    torch.manual_seed(4)
+    nsf = zf.make_zuko_flow(F, P, hidden_features=[16, 16])
+    mapping = _mapping(4)
+    torch.save([nsf, 5], str(tmp_path / "flow.pkl"))
+    np.savez_compressed(str(tmp_path / "x_mapping_data.npy"), **mapping)
+    flow = load_astro_flow(str(tmp_path), pickle="flow.pkl", mapping="x_mapping_data.npy.npz")
+    assert "param_names" not in flow.metadata
+    direct = zf.ZukoAstroFlow(nsf, "rho|theta", mapping, P)
+    rho, theta = (np.asarray(a) for a in _points(ff.FlaxAstroFlow.from_zuko(direct)))
+    assert np.array_equal(flow.log_prob(rho, theta), direct.log_prob(rho, theta))
+
+    direct.save(str(tmp_path / "zdir"))
+    again = load_astro_flow(str(tmp_path / "zdir"))
+    assert isinstance(again, zf.ZukoAstroFlow)
+    assert np.array_equal(again.log_prob(rho, theta), direct.log_prob(rho, theta))
 
 
 def test_pandora_pickle_through_conversion(tmp_path):
@@ -450,7 +693,7 @@ def test_train_astro_flow_flax_on_gpu(tmp_path):
     if jax.default_backend() != "gpu":
         pytest.skip("needs JAX on a GPU")
     ts = _small_set()
-    flow, hist = astro.train_astro_flow(
+    flow, hist = train.train_astro_flow(
         ts, str(tmp_path / "flow"), val=(2, 10), steps=300, batch_size=64, save_freq=100,
         mode="flat", backend="flax", hidden_dims=[32, 32],
         train_kwargs=dict(learning_rate=3e-3, seed=0, val_ndraws=2000, progress_bar=False,

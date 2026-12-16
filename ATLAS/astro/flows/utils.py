@@ -6,14 +6,16 @@ Torch-free pieces shared by the zuko and flax flow trainers.
   torch arrays.
 * :func:`batched_histogram`, :func:`hellinger` and :class:`HellingerMonitor`
   implement Pandora's Hellinger-distance early stopping (``ValidationHell``).
+* :func:`sample_in_chunks` draws flow samples for many contexts under a row
+  cap, halving it on an out-of-memory error (ng20astromethods' ``sample_flow``).
 """
 
 import random
 
 import numpy as np
 
-__all__ = ["NF_TYPES", "BatchSampler", "gather", "batched_histogram", "hellinger",
-           "HellingerMonitor"]
+__all__ = ["NF_TYPES", "MAX_ROWS", "BatchSampler", "gather", "sample_in_chunks", "is_jax_oom",
+           "batched_histogram", "hellinger", "HellingerMonitor"]
 
 # 'rho|theta': density of log10_rho given the astrophysical parameters (used for
 # inference); 'theta|rho': the reverse; 'rho': unconditional density of log10_rho.
@@ -131,6 +133,79 @@ class BatchSampler:
 def gather(data, idx):
     """Rows of ``data`` (numpy, jax or torch) selected by an index tuple from ``BatchSampler.indices``."""
     return data[tuple(idx)]
+
+
+########################################################################################
+# Batched flow sampling
+########################################################################################
+
+# Most flow samples drawn in one call (ng20astromethods' validate_flow default). A
+# [512] * 8 network in float64 needs about 8 GiB for this many rows.
+MAX_ROWS = 2**21
+
+
+def sample_in_chunks(draw, n_contexts, n_per_context, max_rows, is_oom, on_oom=None):
+    """
+    Draw flow samples for many contexts in chunks that bound device memory.
+
+    The loop of ng20astromethods' ``validate_flow.sample_flow``:
+    ``draw(start, stop)`` is called over consecutive chunks of
+    ``max(1, max_rows // n_per_context)`` contexts. When a call fails with an
+    out-of-memory error, ``max_rows`` is halved (not below ``n_per_context``)
+    and the chunk retried, with a warning; a single context that still does
+    not fit re-raises.
+
+    Parameters
+    ----------
+    draw : callable
+        ``draw(start, stop)`` returns the samples of contexts ``start:stop``
+        as a host (numpy) array, so asynchronous device errors surface inside
+        the call.
+    n_contexts, n_per_context : int
+        Number of contexts, and samples drawn for each.
+    max_rows : int
+        Most samples drawn in one call.
+    is_oom : callable
+        ``is_oom(exc)`` is true for the backend's out-of-memory error.
+    on_oom : callable, optional
+        Called before a retry, e.g. ``torch.cuda.empty_cache``.
+
+    Returns
+    -------
+    outputs : list
+        ``draw``'s outputs, in context order.
+    max_rows : int
+        The cap in force at the end; callers keep it for later calls, as
+        ``sample_flow`` does for the rest of its run.
+    """
+    import warnings
+
+    outputs, start = [], 0
+    while start < n_contexts:
+        chunk = max(1, int(max_rows) // n_per_context)
+        try:
+            outputs.append(draw(start, min(start + chunk, n_contexts)))
+        except Exception as exc:
+            if not is_oom(exc):
+                raise
+            if chunk == 1:      # one context per call already: cannot shrink further
+                raise RuntimeError(f"out of memory drawing {n_per_context} flow samples for a single "
+                                   "context; draw fewer samples per context") from exc
+            if on_oom is not None:
+                on_oom()
+            max_rows = max(n_per_context, int(max_rows) // 2)
+            warnings.warn(f"out of memory drawing flow samples; retrying with max_rows = {max_rows}",
+                          RuntimeWarning, stacklevel=2)
+            continue
+        start += chunk
+    return outputs, max_rows
+
+
+def is_jax_oom(exc):
+    """True for XLA's out-of-memory error (a ``JaxRuntimeError`` reporting RESOURCE_EXHAUSTED)."""
+    import jax
+
+    return isinstance(exc, jax.errors.JaxRuntimeError) and "RESOURCE_EXHAUSTED" in str(exc)
 
 
 ########################################################################################
