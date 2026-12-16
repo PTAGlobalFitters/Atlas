@@ -103,7 +103,7 @@ def train_astro_flow(training_set, save_dir, nf_type="rho|theta", B=5, val=None,
     flow_meta = {k: metadata[k] for k in ("param_names", "f_conv", "tspan")}
     # the holodeck parameter space, so pspace_log_prior can find the prior on theta
     if training_set.metadata.get("param_space") is not None:
-        flow_meta["param_space"] = training_set.metadata["param_space"]
+        flow_meta["param_space"] = metadata["param_space"] = training_set.metadata["param_space"]
     if backend == "flax":
         from ATLAS.astro.flows import flax as ff
 

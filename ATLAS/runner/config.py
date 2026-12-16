@@ -839,6 +839,8 @@ def _validate_astro(run, parsed, priors, check_files):
             needs_torch = True                     # an ng20 pickle
     # flax evaluates every flow in the model; torch only loads the zuko formats
     missing = [m for m in ("flax", "distrax") if importlib.util.find_spec(m) is None]
+    if a["log_prior"] == "pspace" and importlib.util.find_spec("holodeck") is None:
+        missing.append("holodeck")
     if needs_torch:
         missing += [m for m in ("torch", "zuko") if importlib.util.find_spec(m) is None]
     if missing:
