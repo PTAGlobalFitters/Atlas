@@ -912,6 +912,15 @@ def _validate_astro(run, parsed, priors, check_files):
             and isinstance(fb["num_irn_bins"], int) and info["n_freqs"] > fb["num_irn_bins"]:
         errs.append(f"with 'unc+astro->unc' the flow's {info['n_freqs']} GWB bins sit inside the "
                     f"IRN basis: frequency_bins.num_irn_bins must be >= {info['n_freqs']}")
+    # A shared basis built by another signal must sit at the flow's frequencies
+    rep = parsed["representative"]
+    if "astro" in parsed["shared_names"] and rep not in (None, "astro"):
+        if fb["use_pulsar_tspan"]:
+            errs.append(f"frequency_bins.use_pulsar_tspan cannot be used with '{rep}+astro->{rep}': "
+                        "the flow's GWB bins need the PTA Tspan")
+        if rep == "unc" and fb["irn_user_freqs"] is not None:
+            errs.append("frequency_bins.irn_user_freqs cannot be used with 'unc+astro->unc': "
+                        "the flow fixes the GWB frequencies inside the IRN basis")
 
     return errs, dict(rho=rho, theta=theta, fixed=dict(fixed), log_prior=lp)
 

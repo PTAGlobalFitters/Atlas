@@ -1335,6 +1335,21 @@ class SuperSignal:
                 raise ValueError(
                     f"the astro block samples {n_rho} amplitudes but its flow models "
                     f"{self.astro_signal.flow.n_freqs} frequency bins")
+            # AstroGWB checked its own frequencies against the flow's, but a
+            # shared block uses the representative's basis (e.g. 'unc' with
+            # user frequencies or per-pulsar Tspans): check that one, per pulsar.
+            parsed = sutils.parse_basis_string(self.signal_combination_string)
+            rep = parsed['representative']
+            if 'astro' in parsed['shared_names'] and rep != 'astro':
+                rep_f = np.atleast_2d(np.asarray(self.signal_map[rep].freqs))[:, :n_rho]
+                astro_f = np.asarray(self.astro_signal.freqs)
+                if rep_f.shape[1] != n_rho or not np.allclose(
+                        rep_f, astro_f[None, :], rtol=self.astro_signal.freq_rtol, atol=0):
+                    raise ValueError(
+                        f"the shared basis comes from '{rep}', whose first {n_rho} "
+                        f"frequencies {rep_f} differ from the astro flow's {astro_f}; "
+                        f"build '{rep}' on the PTA Tspan without user frequencies, or "
+                        "put 'astro' in its own block")
 
         # phi comes back at basis-column (mode) resolution whenever the GTM
         # block is mode-resolved; otherwise it is at frequency-bin resolution

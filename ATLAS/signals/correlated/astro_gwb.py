@@ -168,6 +168,8 @@ class AstroGWB(Correlated):
         self.log_prior_volume = jnp.sum(jnp.log(self.parameter_range[:, 1] - self.parameter_range[:, 0]))
 
         # ---- the flow must be evaluated at the bins it was trained at ----
+        # Kept for SuperSignal, which checks a shared basis built by another signal
+        self.freq_rtol = freq_rtol
         f_conv = flow.metadata.get('f_conv')
         if f_conv is None:
             warnings.warn(

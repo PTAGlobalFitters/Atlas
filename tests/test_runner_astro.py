@@ -41,6 +41,9 @@ from . import harness as H  # noqa: E402
 from .test_flax_flows import F, _flow  # noqa: E402
 
 pytestmark = pytest.mark.astro
+# log_prior: pspace (the default below) builds its prior from a holodeck parameter space
+needs_holodeck = pytest.mark.skipif(importlib.util.find_spec("holodeck") is None,
+                                    reason="log_prior: pspace needs holodeck")
 
 ROOT = Path(__file__).resolve().parent.parent
 NPSR, N_IRN = 3, 6
@@ -111,6 +114,7 @@ def files(tmp_path_factory):
     tspan_flow = 0.99 * tspan_data                 # a shorter flow span: set, with a warning
     flow = save_flow(tmp / "flow", tspan_flow)
     save_flow(tmp / "flow_no_pspace", tspan_flow, param_space=None)
+    save_flow(tmp / "flow_custom_pspace", tspan_flow, param_space="PS_Not_Registered")
     save_flow(tmp / "flow_theta_rho", tspan_flow, nf_type="theta|rho")
     # ng20 offset-mode flows (sampled in y = log10(rho + c)), with and without a zero slab
     save_flow(tmp / "flow_slab", tspan_flow, zero_handling="offset", rho_offset=C_OFF, slab_dex=SLAB)
@@ -315,6 +319,8 @@ def _set(path, value):
     (dict(flow="flow_no_slab"), None, "without a zero slab"),
     ({}, _set("frequency_bins.gwb_user_freqs", [1e-9, 2e-9]), "gwb_user_freqs cannot be used"),
     ({}, _set("frequency_bins.num_irn_bins", F - 1), f"num_irn_bins must be >= {F}"),
+    ({}, _set("frequency_bins.use_pulsar_tspan", True), "use_pulsar_tspan cannot be used"),
+    ({}, _set("frequency_bins.irn_user_freqs", [1e-9, 2e-9]), "irn_user_freqs cannot be used"),
     ({}, _set("sampler.beta", 0.5), "TI evidence is not supported for 'astro'"),
     ({}, _set("model.basis_string", "ltm|unc+astro->unc;cor"), "cannot be combined"),
 ])
@@ -377,6 +383,7 @@ def test_shipped_configs_validate():
 
 # ---- build -----------------------------------------------------------------------------------
 
+@needs_holodeck
 def test_runner_model_equals_python_model(files):
     '''
 
@@ -411,6 +418,7 @@ def test_runner_model_equals_python_model(files):
     assert np.isfinite(got) and abs(got - want) <= TIGHT * abs(want)
 
 
+@needs_holodeck
 def test_tspan_policy_reaches_the_build(files):
     run = make_run(files, name="warn")
     with pytest.warns(UserWarning, match="shorter"):
@@ -444,6 +452,54 @@ def test_hook_log_prior(files):
     assert abs((hooked - plain) - want) <= TIGHT * max(1.0, abs(hooked))
 
 
+@pytest.mark.parametrize("basis_kw", [
+    dict(irn_user_freqs="shifted"),
+    dict(use_pulsar_tspan=True),
+])
+def test_shared_basis_off_the_flow_frequencies(files, basis_kw):
+    '''
+
+    With 'unc+astro->unc' the flow reads the unc basis: unc frequencies off
+    the flow's (user frequencies, or per-pulsar Tspans) are rejected at assembly.
+
+    Arguments
+    ------------------------------
+    files : dict
+    	The `files` fixture.
+    basis_kw : dict
+    	Keywords of `make_red_noise` that move the unc frequencies.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    run = make_run(files, name="shared_freqs")
+    psrs = data_io.load_pulsars(run)
+    data_io.restrict_design_matrix(run, psrs)
+    data = PTA_Data(psrs, num_irn_bins=N_IRN, num_gwb_bins=None, num_dm_bins=None,
+                    num_det_bins=None, adaptus_basis=None, adaptus_size=None,
+                    linear_timing=True, marg_timing=False,
+                    noise_dict=data_io.load_noise_dict(run), dm_ref_freq=1400.0)
+    flow = load_astro_flow(str(files["dir"] / "flow"))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        set_flow_tspan(data, flow)
+    if basis_kw.get("irn_user_freqs") == "shifted":
+        basis_kw = dict(irn_user_freqs=1.01 * sutils.get_harmonic_frequencies(N_IRN, data.pta_tspan))
+    elif np.allclose(data.psr_tspans, data.pta_tspan, rtol=1e-10, atol=0):
+        pytest.skip("every pulsar spans the PTA Tspan")
+    mb = ModelBuilder(data=data)
+    mb.make_white_noise(stabilize_TNT=False, include_ecorr=True)
+    with pytest.raises(ValueError, match="the shared basis comes from 'unc'"):
+        mb.make_red_noise(
+            "ltm|unc+astro->unc", irn_psd_function=powerlaw,
+            irn_lower_bound_psd=jnp.array([IRN[0][0], IRN[1][0]]),
+            irn_upper_bound_psd=jnp.array([IRN[0][1], IRN[1][1]]),
+            astro_flow=flow, **basis_kw)
+
+
+@needs_holodeck
 def test_ti_and_flow_prior_are_rejected_in_the_model(files):
     run = make_run(files, name="ti")
     with warnings.catch_warnings():
@@ -458,6 +514,7 @@ def test_ti_and_flow_prior_are_rejected_in_the_model(files):
 
 # ---- a run -----------------------------------------------------------------------------------
 
+@needs_holodeck
 def test_run_saves_named_astro_parameters(files):
     run = make_run(files, name="e2e")
     status = run_one(run)
@@ -484,6 +541,35 @@ def test_run_saves_named_astro_parameters(files):
     assert q["ci68"] == list(np.percentile(post[:, 0], [16, 84]))
 
 
+def test_run_without_saved_samples(files):
+    '''
+
+    With output.save.samples off, no raw spectrum draws are written, but the
+    summary still has them; a parameter space holodeck cannot resolve skips
+    the flow-prior spectrum instead of failing the run.
+
+    Arguments
+    ------------------------------
+    files : dict
+    	The `files` fixture.
+
+    Returns
+    ------------------------------
+    None
+
+    '''
+    run = make_run(files, name="no_samples", flow="flow_custom_pspace", log_prior=None,
+                   edit=_set("output.save.samples", False))
+    status = run_one(run)
+    assert status["state"] == "done", status.get("traceback")
+    out = Path(run["run"]["output_dir"])
+    assert not (out / "samples.npz").exists() and not (out / "gwb_log10_rho.npy").exists()
+    summary = json.loads((out / "summary.json").read_text())
+    assert list(summary["p_rho_zero"]) == ["posterior"]          # no flow-prior spectrum
+    assert len(summary["gwb_log10_rho"]) == F
+
+
+@needs_holodeck
 def test_zero_slab_run(files):
     '''
 
@@ -520,6 +606,7 @@ def test_zero_slab_run(files):
 
 # ---- an ng20 flow (atlas-env-2) -------------------------------------------------------------
 
+@needs_holodeck
 def test_ng20_offset_flow_through_the_runner(files):
     '''
 

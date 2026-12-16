@@ -276,6 +276,10 @@ def test_from_pandora_pickles(tmp_path, payload):
     loaded.save(str(tmp_path / "saved"))
     again = zf.ZukoAstroFlow.load(str(tmp_path / "saved"))
     assert np.array_equal(again.log_prob(rho, theta), direct.log_prob(rho, theta))
+    # a loaded flow's metadata (which records its source) can be passed back in
+    reloaded = zf.ZukoAstroFlow.from_pandora(path, str(tmp_path / "x_mapping_data.npy.npz"),
+                                             metadata=loaded.metadata)
+    assert reloaded.metadata["source"] == os.path.abspath(path)
     if payload == "nfmaker":
         torch.save([flow, 4], path)
         with pytest.raises(ValueError, match="B=4"):

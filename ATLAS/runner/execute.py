@@ -210,7 +210,7 @@ def _astro_spectrum(run, b, samples, out_dir):
     """run_pandora's GWB spectrum outputs for an astro run.
 
     Writes ``gwb_log10_rho.npy`` ((chains x draws, F) log10 rho, NaN where
-    rho = 0) and returns the ``p_rho_zero`` / ``gwb_log10_rho`` summary blocks,
+    rho = 0) when ``output.save.samples`` is set, and returns the ``p_rho_zero`` / ``gwb_log10_rho`` summary blocks,
     with the flow prior's when a parameter space is known and
     ``model.signals.astro.n_prior_draws`` > 0.
     """
@@ -218,7 +218,8 @@ def _astro_spectrum(run, b, samples, out_dir):
     sig, a = b.rn.astro_signal, run["model"]["signals"]["astro"]
     red = np.asarray(samples["red_noise"])
     post = gwb_log10_rho(red[..., b.rn.common_param_slice].reshape(-1, sig.flow.n_freqs), sig.flow)
-    np.save(out_dir / "gwb_log10_rho.npy", post)
+    if run["output"]["save"]["samples"]:
+        np.save(out_dir / "gwb_log10_rho.npy", post)
 
     prior = None
     pspace = a["pspace"] or sig.flow.metadata.get("param_space")
@@ -228,7 +229,8 @@ def _astro_spectrum(run, b, samples, out_dir):
                                          sig.varied, np.asarray(sig.astro_lower),
                                          np.asarray(sig.astro_upper), a["n_prior_draws"],
                                          int(run["sampler"]["seed"]))
-        except ImportError as exc:
+        except (ImportError, KeyError) as exc:
+            # no holodeck, or a parameter space holodeck does not register
             log.warning("flow-prior spectrum skipped: %s", exc)
     return spectrum_summary(post, prior)
 

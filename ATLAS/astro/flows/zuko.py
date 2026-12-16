@@ -537,7 +537,7 @@ class ZukoAstroFlow:
         n_total = len(mapping["mean"])
         n_params = arch["n_features"] if nf_type == "theta|rho" else n_total - arch["n_features"]
         return cls(flow, nf_type, mapping, n_params, device=device,
-                   metadata=dict(found, **(metadata or {}), source=os.path.abspath(pickle_path)))
+                   metadata={**found, **(metadata or {}), "source": os.path.abspath(pickle_path)})
 
 
 # ng20astromethods' transform_data.npz key -> Atlas metadata key
