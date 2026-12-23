@@ -1,0 +1,1661 @@
+diff --git a/ATLAS/model_builder.py b/ATLAS/model_builder.py
+index 92283bc..c4471bd 100644
+--- a/ATLAS/model_builder.py
++++ b/ATLAS/model_builder.py
+@@ -106,14 +106,18 @@ class ModelBuilder:
+             data=self.data,
+         )
+ 
+-    def make_white_noise(self, stabilize_TNT = True, include_ecorr = None):
++    def make_white_noise(self, stabilize_TNT = True, include_ecorr = None,
++                         batched_helpers = 'auto'):
+         """Build the white noise covariance.
+ 
+         ``include_ecorr=None`` takes the answer from ``data.include_ecorr``,
+         which PTA_Data detects from the TOA epochs; True/False overrides it.
++        ``batched_helpers`` ('auto' | True | False) chooses how the noise-weighted
++        products are formed; see :class:`ATLAS.nMatrix.base.WhiteCov`.
+         """
+         wn_model = WhiteCov(data=self.data, stabilize_TNT=stabilize_TNT,
+-                            include_ecorr=include_ecorr)
++                            include_ecorr=include_ecorr,
++                            batched_helpers=batched_helpers)
+         return wn_model
+ 
+     def make_red_noise(self,
+diff --git a/ATLAS/nMatrix/base.py b/ATLAS/nMatrix/base.py
+index 1ed7091..13198c8 100644
+--- a/ATLAS/nMatrix/base.py
++++ b/ATLAS/nMatrix/base.py
+@@ -909,7 +909,8 @@ class WhiteCov:
+                 efac_prior_normal = (1., 0.25), # (mean, std)
+                 log10equad_prior_bounds = (-9, -5), # (low, high)
+                 log10ecorr_prior_bounds = (-9, -5), # (low, high)
+-                include_ecorr = None
++                include_ecorr = None,
++                batched_helpers = 'auto',
+                 ):
+         """Construct a multi-pulsar white noise covariance handler.
+ 
+@@ -948,7 +949,23 @@ class WhiteCov:
+             Defaults to None, which takes the answer from ``data.include_ecorr``
+             (detected from the TOA epochs by :class:`ATLAS.data.PTA_Data`) and
+             falls back to True if the data object does not carry the attribute.
++        batched_helpers : {'auto', True, False}, optional
++            How ``get_red_helpers`` forms its products. ``'auto'`` (default)
++            uses :class:`ATLAS.nMatrix.batched.BatchedRedHelpers`, which treats
++            all pulsars in a fixed number of array operations and removes
++            DMX-like timing columns by segment sums, wherever it applies, and
++            the per-pulsar loop otherwise (fixed diagonal white noise, a
++            rank-deficient timing model); ``batched_helpers_status`` says
++            which. ``True`` requires the batched path (raises if it does not
++            apply); ``False`` always loops. Both give the same products to
++            rounding. The batched object is built on the first call.
+         """
++        if batched_helpers not in ('auto', True, False):
++            raise ValueError("batched_helpers must be 'auto', True or False, "
++                             f"got {batched_helpers!r}")
++        self.batched_helpers = batched_helpers
++        self._batched = None
++        self._batched_reason = None
+         if include_ecorr is None:
+             include_ecorr = getattr(data, 'include_ecorr', None)
+             if include_ecorr is None:
+@@ -1078,10 +1095,42 @@ class WhiteCov:
+     # Solvers
+     # ------------------------------------------------------------------
+ 
++    def _batched_products(self):
++        """The BatchedRedHelpers for this model, or None to use the loop."""
++        if self.batched_helpers is False:
++            return None
++        if self._batched is None and self._batched_reason is None:
++            from ATLAS.nMatrix.batched import BatchedRedHelpers, NotBatchable
++            try:
++                # The first call often comes while a model is being traced (jit,
++                # grad, vmap): build the index arrays eagerly so no tracer is stored.
++                with jax.ensure_compile_time_eval():
++                    self._batched = BatchedRedHelpers(self)
++            except NotBatchable as exc:
++                if self.batched_helpers is True:
++                    raise
++                self._batched_reason = str(exc)
++        return self._batched
++
++    @property
++    def batched_helpers_status(self):
++        """'batched', 'loop (...)' with the reason, or 'not built yet'."""
++        if self.batched_helpers is False:
++            return "loop (batched_helpers=False)"
++        if self._batched is not None:
++            return "batched"
++        if self._batched_reason is not None:
++            return f"loop ({self._batched_reason})"
++        return "not built yet"
++
+     def get_red_helpers(self, red_noise_basis, residuals, white_noise_params):
+         """Compute both F_p^T N_p^{-1} F_p and F_p^T N_p^{-1} r_p per pulsar.
+         NOTE: The F-matrix can be replaced with a T-matrix. F and T are interchangable.
+ 
++        With ``batched_helpers`` 'auto' or True this is computed for all pulsars at
++        once by :class:`ATLAS.nMatrix.batched.BatchedRedHelpers` (same result to
++        rounding); the per-pulsar loop below is the fallback.
++
+         Appends r_p as an extra column of the right-hand side so only one
+         call to solve() is needed per pulsar:
+             solve(F_p, [F_p | r_p]) = [F_p^T N_p^{-1} F_p | F_p^T N_p^{-1} r_p]
+@@ -1101,6 +1150,13 @@ class WhiteCov:
+         rNr: array [1]
+         log_det_N: array [1]
+         """
++        batched = self._batched_products()
++        if batched is not None:
++            FNF, FNr, rNr, log_det_N = batched(red_noise_basis, residuals, white_noise_params)
++            if self.stabilize:
++                FNF = stabilize_TNT(FNF, FNF.shape[-1])
++            return FNF, FNr, rNr, log_det_N
++
+         N_basis = red_noise_basis.shape[1]
+         residuals = jnp.reshape(residuals, (-1,))
+         FNF = jnp.zeros((self.npulsars, N_basis, N_basis))
+@@ -1281,6 +1337,11 @@ class WhiteCov:
+         if np.unique(cols).size != cols.size:
+             raise ValueError("cols must not repeat")
+ 
++        batched = self._batched_products()
++        if batched is not None:
++            return batched.partial(red_noise_basis, cols, base_helpers, residuals,
++                                   white_noise_params)
++
+         wn_params_start_idx = 0
+         for pidx, cov, start, end in zip(self.pulsar_idxs,
+                                          self.cov_matrices,
+diff --git a/ATLAS/nMatrix/batched.py b/ATLAS/nMatrix/batched.py
+new file mode 100644
+index 0000000..ed81e31
+--- /dev/null
++++ b/ATLAS/nMatrix/batched.py
+@@ -0,0 +1,431 @@
++"""Noise-weighted products for all pulsars at once.
++
++``WhiteCov.get_red_helpers`` loops over pulsars in Python: for every pulsar it
++applies N^{-1} (or the timing-marginalised D^{-1}) and forms one Gram matrix.
++That is ~20 small device operations per pulsar, twice that for a gradient,
++which leaves a GPU waiting on kernel launches.  When the white noise is
++sampled, those products are rebuilt at every step.
++
++:class:`BatchedRedHelpers` computes the same four outputs,
++
++    TNT [npsr, m, m],  TNr [npsr, m],  rNr (scalar),  logdet (scalar),
++
++with a fixed number of array operations, whatever the number of pulsars:
++
++1. per-TOA white noise from the parameter vector by two gathers;
++2. every pulsar's TOAs padded to a multiple of ``rows`` (zero weight, zero
++   rows), so the TOA axis reshapes to ``[n_chunks, rows]`` with each chunk
++   inside one pulsar;
++3. ECORR (Sherman-Morrison per epoch) by segment sums over the epochs of all
++   pulsars;
++4. the Gram matrices ``[M_d | T | r]^T N^{-1} [M_d | T | r]`` as one batched
++   matrix product over the chunks and one segment sum to the pulsars;
++5. *window* timing columns (see below) removed by segment sums;
++6. the remaining (dense) timing columns removed by one batched Cholesky
++   Schur complement, columns padded to the widest pulsar.
++
++Window columns.  A set of timing columns with pairwise disjoint supports, such
++that every ECORR epoch lies inside one column's support or outside all of
++them, makes N + (those columns with an infinite prior) block diagonal by
++column: each is an infinite-prior rank-one update, removed with sums over its
++support (cost ~ n_toa * columns instead of n_toa * columns^2).  DMX columns
++are the usual case (7410 of the 8573 timing columns of NANOGrav 15-yr; every
++TOA in one window, every epoch inside one window).  They are found from the
++design matrix itself, not from labels.  Data without such columns (e.g. DM
++modelled as a Gaussian process) simply has none: steps 1-4 and 6 still apply.
++
++Exactness.  Same linear algebra in a different order.  The timing model is
++marginalised in the basis ``M' = [svd(M_dense) | unit window columns]``
++instead of ATLAS's ``svd(M)``; both span the same space, so
++``log|M'^T N^{-1} M'| = log|U^T N^{-1} U| + log|M'^T M'|`` and the constant
++``log|M'^T M'|`` is subtracted: ``logdet`` follows ATLAS's convention,
++``Mprior`` included.
++
++Used by ``WhiteCov`` (``batched_helpers='auto'`` or ``True``); construct it
++directly only for testing.
++"""
++
++from __future__ import annotations
++
++import numpy as np
++import jax
++import jax.numpy as jnp
++import jax.scipy.linalg as jsl
++
++__all__ = ["BatchedRedHelpers", "NotBatchable", "find_window_columns", "row_chunks"]
++
++
++def row_chunks(lengths, rows):
++    """Padded row layout of concatenated per-pulsar arrays.
++
++    Each pulsar's rows are padded to a multiple of ``rows``, so the padded axis
++    reshapes to ``[n_chunks, rows]`` with every chunk inside one pulsar.
++
++    Returns
++    -------
++    src : int array [n_pad]
++        Original row of each padded row, ``sum(lengths)`` for padding (index an
++        array with one zero row appended).
++    pos : int array [sum(lengths)]
++        Padded row of each original row (``x_pad[pos] == x``).
++    chunk_psr : int array [n_chunks]
++        Pulsar of each chunk.
++    """
++    lengths = np.asarray(lengths, dtype=np.int64)
++    n = int(lengths.sum())
++    plen = -(-lengths // rows) * rows
++    src = np.full(int(plen.sum()), n, np.int64)
++    pos = np.zeros(n, np.int64)
++    chunk_psr = []
++    q = a = 0
++    for p, (L, P) in enumerate(zip(lengths, plen)):
++        src[q:q + L] = np.arange(a, a + L)
++        pos[a:a + L] = np.arange(q, q + L)
++        chunk_psr.extend([p] * int(P // rows))
++        q += int(P)
++        a += int(L)
++    return src, pos, np.asarray(chunk_psr, np.int32)
++
++
++class NotBatchable(ValueError):
++    """The batched path does not apply to this white-noise model."""
++
++
++def find_window_columns(M, toa_epoch, nepochs):
++    """Columns of ``M`` that can be marginalised as disjoint windows.
++
++    Greedy over columns by increasing support: a column is taken when its
++    support overlaps no column already taken, and contains every ECORR epoch
++    it touches.  Any set chosen this way is valid; picking the small supports
++    first takes all DMX windows and leaves overlapping columns (JUMP, FD,
++    spin, astrometry) to the dense block.
++
++    Parameters
++    ----------
++    M : array [n_toa, k]
++    toa_epoch : int array [n_toa]
++        ECORR epoch of each TOA, ``nepochs`` for TOAs in no epoch.
++    nepochs : int
++
++    Returns
++    -------
++    int array of column indices.
++    """
++    M = np.asarray(M)
++    nz = M != 0
++    size = nz.sum(0)
++    toa_epoch = np.asarray(toa_epoch)
++    in_epoch = toa_epoch < nepochs
++    epoch_size = np.bincount(toa_epoch[in_epoch], minlength=nepochs)
++    taken = np.zeros(M.shape[0], bool)
++    out = []
++    for c in np.argsort(size, kind="stable"):
++        if size[c] == 0:
++            continue
++        s = nz[:, c]
++        if (s & taken).any():
++            continue
++        e = toa_epoch[s & in_epoch]
++        if e.size:
++            touched = np.unique(e)
++            if (np.bincount(e, minlength=nepochs)[touched] != epoch_size[touched]).any():
++                continue
++        taken |= s
++        out.append(c)
++    return np.sort(np.asarray(out, dtype=int))
++
++
++def _orthonormal(M):
++    """Orthonormal basis of the column space of M (columns scaled first: raw
++    design-matrix columns differ by many orders of magnitude)."""
++    if M.shape[1] == 0:
++        return M
++    norm = np.linalg.norm(M, axis=0)
++    if (norm == 0).any():
++        raise NotBatchable("a timing design-matrix column is identically zero")
++    U, s, _ = np.linalg.svd(M / norm, full_matrices=False)
++    if s[-1] <= s[0] * 1e-12:
++        raise NotBatchable("the dense part of a timing design matrix is rank deficient")
++    return U
++
++
++class BatchedRedHelpers:
++    """``WhiteCov.get_red_helpers`` for all pulsars at once.
++
++    Parameters
++    ----------
++    wc : ATLAS.nMatrix.base.WhiteCov
++        With ``SinglePulsarWhiteCov`` pulsars (``diag_white_cov=False``).
++    rows : int
++        TOA rows per chunk of the batched Gram product.  Larger chunks mean
++        fewer, bigger matrix products and more padding; 1024 pads NANOGrav
++        15-yr by 5%.
++    windows : bool
++        Marginalise window columns by segment sums (exact; see the module
++        docstring).  False keeps every timing column in the dense block.
++
++    Calling it as ``(red_noise_basis, residuals, white_noise_params)`` returns
++    ``(TNT, TNr, rNr, logdet)``, unstabilised.  It is jit-, grad- and
++    vmap-compatible.
++
++    Raises
++    ------
++    NotBatchable
++        Fixed diagonal white noise (``DiagSinglePulsarWhiteCov``), a
++        rank-deficient timing model, or ATLAS's timing basis having a
++        different number of columns than the design matrix.
++    """
++
++    def __init__(self, wc, rows=1024, windows=True):
++        if getattr(wc, "diag_white_cov", False):
++            raise NotBatchable("fixed diagonal white noise (its products are computed once)")
++        covs = wc.cov_matrices
++        psrs = wc.data.psrs
++        self.npsr = len(covs)
++        self.marg = bool(wc.marg)
++        self.rows = int(rows)
++        if self.rows < 1:
++            raise ValueError("rows must be >= 1")
++        n = int(wc.total_ntoas)
++        self.n = n
++
++        toaerr2 = np.zeros(n)
++        ef_idx = np.zeros(n, np.int64)
++        eq_idx = np.zeros(n, np.int64)
++        epoch = np.zeros(n, np.int64)
++        window = np.full(n, -1, np.int64)
++        vval = np.zeros(n)
++        ec_idx = []
++        dense = []
++        win_psr, win_slot = [], []
++        logdet_const = 0.0
++        p0 = e0 = w0 = 0
++        self.n_window_columns = []
++        self.n_dense_columns = []
++        for p, (cov, psr, a, b) in enumerate(zip(covs, psrs, wc.toa_starts, wc.toa_ends)):
++            nb = cov.n_backends
++            B = np.asarray(cov.B)
++            toaerr2[a:b] = np.asarray(cov.toaerrs, float) ** 2
++            ef_idx[a:b] = p0 + B
++            eq_idx[a:b] = p0 + nb + B
++            te = np.asarray(cov.toa_epoch).astype(np.int64)
++            ne = int(cov.nepochs)
++            epoch[a:b] = np.where(te < ne, te + e0, -1)
++            if cov.include_ecorr:
++                ec_idx.extend(p0 + 2 * nb + np.asarray(cov.V).astype(np.int64))
++            else:
++                ec_idx.extend([-1] * ne)
++            e0 += ne
++            p0 += cov.n_params
++            if not self.marg:
++                continue
++
++            M = np.asarray(psr.Mmat, float)
++            k_atlas = np.asarray(cov.Mmat).shape[1]
++            if k_atlas != M.shape[1]:
++                raise NotBatchable(f"{psr.name}: {M.shape[1]} design-matrix columns, "
++                                   f"{k_atlas} in ATLAS's timing basis")
++            wcols = find_window_columns(M, te, ne) if windows else np.zeros(0, int)
++            isw = np.zeros(M.shape[1], bool)
++            isw[wcols] = True
++            V = M[:, isw]
++            Vn = V / np.linalg.norm(V, axis=0) if V.shape[1] else V
++            if V.shape[1]:
++                nzv = V != 0
++                loc = np.where(nzv.any(1), np.argmax(nzv, 1), -1)
++                window[a:b] = np.where(loc >= 0, loc + w0, -1)
++                vval[a:b] = np.where(loc >= 0, Vn[np.arange(len(V)), np.maximum(loc, 0)], 0.0)
++            win_psr.extend([p] * V.shape[1])
++            win_slot.extend(range(V.shape[1]))
++            w0 += V.shape[1]
++            Ud = _orthonormal(M[:, ~isw])
++            dense.append(Ud)
++            self.n_window_columns.append(int(V.shape[1]))
++            self.n_dense_columns.append(int(Ud.shape[1]))
++            Mp = np.concatenate([Ud, Vn], axis=1)
++            sign, ld = np.linalg.slogdet(Mp.T @ Mp)
++            if sign <= 0:
++                raise NotBatchable(f"{psr.name}: the timing design matrix is rank deficient")
++            logdet_const += ld - float(cov.Mprior)
++
++        self.n_wn = p0
++        self.E, self.W = e0, w0
++        epoch[epoch < 0] = e0
++        window[window < 0] = w0
++
++        # padded layout: each pulsar to a multiple of `rows`; padded row -> appended zero row n
++        src, _pos, chunk_psr = row_chunks([b - a for a, b in zip(wc.toa_starts, wc.toa_ends)],
++                                          self.rows)
++        self.npad = int(src.size)
++        pad = lambda x, fill: np.concatenate([x, [fill]])[src]
++
++        self.src = jnp.asarray(src)
++        self.chunk_psr = jnp.asarray(chunk_psr)
++        self.pad_mask = jnp.asarray(src < n)
++        self.toaerr2 = jnp.asarray(toaerr2)
++        self.ef_idx = jnp.asarray(ef_idx)
++        self.eq_idx = jnp.asarray(eq_idx)
++        self.epoch = jnp.asarray(pad(epoch, e0).astype(np.int32))
++        ec_idx = np.asarray(ec_idx, np.int64)
++        self.ec_idx = jnp.asarray(np.maximum(ec_idx, 0))
++        self.ec_on = jnp.asarray(ec_idx >= 0)
++
++        self.kd = 0
++        if self.marg:
++            self.window = jnp.asarray(pad(window, w0).astype(np.int32))
++            self.vval = jnp.asarray(pad(vval, 0.0))
++            if w0:
++                wmax = int(np.bincount(np.asarray(win_psr, int), minlength=self.npsr).max())
++                gather = np.full((self.npsr, wmax), w0, np.int64)   # w0 -> a zero row
++                gather[np.asarray(win_psr, int), np.asarray(win_slot, int)] = np.arange(w0)
++                self.win_gather = jnp.asarray(gather)
++            self.kd = max(u.shape[1] for u in dense) if dense else 0
++            Md = np.zeros((n + 1, self.kd))
++            mask = np.zeros((self.npsr, self.kd))
++            for p, (u, a, b) in enumerate(zip(dense, wc.toa_starts, wc.toa_ends)):
++                Md[a:b, :u.shape[1]] = u
++                mask[p, :u.shape[1]] = 1.0
++            self.Md = jnp.asarray(Md[src])
++            self.dmask_fill = jnp.asarray(1.0 - mask)
++            # log|D| = ... - sum_p log|M'^T M'| + sum_p Mprior
++            self.const = -logdet_const
++
++    # ------------------------------------------------------------------ #
++    @property
++    def padding(self):
++        """Padded rows / TOAs."""
++        return self.npad / self.n
++
++    def nvec_jvec(self, wn):
++        """Per-TOA diagonal variance and per-epoch ECORR variance."""
++        nvec = wn[self.ef_idx] ** 2 * (self.toaerr2 + 10.0 ** (2.0 * wn[self.eq_idx]))
++        if self.E:
++            jvec = jnp.where(self.ec_on, 10.0 ** (2.0 * wn[self.ec_idx]), 0.0)
++        else:
++            jvec = jnp.zeros((0,), nvec.dtype)
++        return nvec, jvec
++
++    def _pad(self, x):
++        """TOA axis -> padded axis (padded rows zero)."""
++        return jnp.concatenate([x, jnp.zeros((1,) + x.shape[1:], x.dtype)])[self.src]
++
++    def _weights(self, white_noise_params):
++        """(A^{-1} on the padded rows, ECORR variances, log|N|)."""
++        nvec, jvec = self.nvec_jvec(jnp.asarray(white_noise_params))
++        a = jnp.where(self.pad_mask, self._pad(1.0 / nvec), 0.0)
++        logdet = jnp.sum(jnp.log(nvec))
++        if self.E:
++            s = jax.ops.segment_sum(a, self.epoch, num_segments=self.E + 1)[:self.E]
++            logdet = logdet + jnp.sum(jnp.log1p(jvec * s))
++        else:
++            s = None
++        return a, jvec, s, logdet
++
++    def _apply_Ninv(self, Z, a, jvec, s):
++        """N^{-1} Z on the padded rows: diagonal, then Sherman-Morrison per ECORR epoch."""
++        AZ = a[:, None] * Z
++        if not self.E:
++            return AZ
++        UZ = jax.ops.segment_sum(AZ, self.epoch, num_segments=self.E + 1)[:self.E]
++        w = UZ * (jvec / (1.0 + jvec * s))[:, None]
++        w = jnp.concatenate([w, jnp.zeros((1, w.shape[1]), w.dtype)])
++        return AZ - a[:, None] * w[self.epoch]
++
++    def _gram(self, A, B):
++        """Per-pulsar A_p^T B_p of padded-row arrays: one batched product over the
++        row chunks, then a segment sum over the chunks of each pulsar."""
++        R = self.rows
++        Gc = jnp.einsum("cri,crj->cij", A.reshape(-1, R, A.shape[1]), B.reshape(-1, R, B.shape[1]))
++        return jax.ops.segment_sum(Gc, self.chunk_psr, num_segments=self.npsr)
++
++    def _dense_factor(self, Gdd):
++        """Cholesky of the dense timing block, padded columns on a unit diagonal."""
++        return jnp.linalg.cholesky(Gdd + jax.vmap(jnp.diag)(self.dmask_fill))
++
++    def __call__(self, red_noise_basis, residuals, white_noise_params):
++        T = jnp.asarray(red_noise_basis)
++        r = jnp.reshape(jnp.asarray(residuals), (-1,))
++        m = T.shape[1]
++        a, jvec, s, logdet = self._weights(white_noise_params)
++        X = jnp.concatenate(([self.Md] if self.kd else []) + [self._pad(T), self._pad(r[:, None])],
++                            axis=1)                                         # [npad, C] = [Md | T | r]
++        C = X.shape[1]
++        has_w = self.marg and self.W > 0
++        Z = jnp.concatenate([X, self.vval[:, None]], axis=1) if has_w else X
++        NiZ = self._apply_Ninv(Z, a, jvec, s)
++        G = self._gram(X, NiZ[:, :C])                                       # [npsr, C, C]
++
++        if has_w:
++            # window columns: an infinite-prior rank one per window
++            q = jax.ops.segment_sum(self.vval[:, None] * NiZ, self.window,
++                                    num_segments=self.W + 1)               # [W+1, C+1]
++            d = q[:self.W, C]
++            P = q[:self.W, :C] / jnp.sqrt(d)[:, None]
++            P = jnp.concatenate([P, jnp.zeros((1, C), P.dtype)])[self.win_gather]  # [npsr, wmax, C]
++            G = G - jnp.einsum("pwi,pwj->pij", P, P)
++            logdet = logdet + jnp.sum(jnp.log(d))
++
++        if self.marg and self.kd:
++            kd = self.kd
++            L = self._dense_factor(G[:, :kd, :kd])
++            Zs = jsl.solve_triangular(L, G[:, :kd, kd:], lower=True)
++            S = G[:, kd:, kd:] - jnp.einsum("pki,pkj->pij", Zs, Zs)
++            logdet = logdet + 2.0 * jnp.sum(jnp.log(jnp.diagonal(L, axis1=1, axis2=2)))
++        else:
++            S = G
++        if self.marg:
++            logdet = logdet + self.const
++        S = 0.5 * (S + jnp.swapaxes(S, 1, 2))
++        return S[:, :m, :m], S[:, :m, m], jnp.sum(S[:, m, m]), logdet
++
++    def partial(self, red_noise_basis, cols, base_helpers, residuals, white_noise_params):
++        """``__call__`` output after only the columns ``cols`` of T changed.
++
++        Recomputes ``C^T D^{-1} [T | r]`` for ``C = T[:, cols]`` and writes it
++        into rows/columns ``cols`` of TNT and entries ``cols`` of TNr; rNr and
++        log|D| are returned from ``base_helpers`` (they do not depend on T).
++        Cost ~ n_toa * (k_dense + n_cols) * (k_dense + N_basis + 1) instead of
++        n_toa * (k_dense + N_basis + 1)^2.  Same contract as
++        ``WhiteCov.get_red_helpers_partial``: ``base_helpers`` must hold the same
++        white noise and residuals, ``cols`` (static) must not repeat.
++
++        With D^{-1} = N1^{-1} - N1^{-1} Md A^{-1} Md^T N1^{-1}, N1 the white noise
++        with the window columns marginalised and A = Md^T N1^{-1} Md:
++
++            C^T D^{-1} X = H_CX - (L^{-1} H_dC)^T (L^{-1} H_dX),   H = [Md|C]^T N1^{-1} X.
++        """
++        TNT, TNr, rNr, logdet = base_helpers
++        T = jnp.asarray(red_noise_basis)
++        r = jnp.reshape(jnp.asarray(residuals), (-1,))
++        m = T.shape[1]
++        cols = np.asarray(cols, dtype=int)
++        kd = self.kd if self.marg else 0
++        a, jvec, _s, _ld = self._weights(white_noise_params)
++        Xd = [self.Md] if kd else []
++        X = jnp.concatenate(Xd + [self._pad(T), self._pad(r[:, None])], axis=1)   # [npad, kd+m+1]
++        Xc = jnp.concatenate(Xd + [self._pad(T[:, cols])], axis=1)                # [npad, kd+c]
++        has_w = self.marg and self.W > 0
++        Z = jnp.concatenate([Xc, self.vval[:, None]], axis=1) if has_w else Xc
++        NiZ = self._apply_Ninv(Z, a, jvec, _s)
++        Y = NiZ[:, :Xc.shape[1]]
++        if has_w:
++            # N1^{-1} Xc = N^{-1} Xc - (N^{-1} v) q_w / d_w on the rows of window w
++            q = jax.ops.segment_sum(self.vval[:, None] * NiZ, self.window,
++                                    num_segments=self.W + 1)
++            d = q[:self.W, -1]
++            coef = jnp.concatenate([q[:self.W, :-1] / d[:, None],
++                                    jnp.zeros((1, Xc.shape[1]), q.dtype)])
++            Y = Y - NiZ[:, -1:] * coef[self.window]
++        H = self._gram(Y, X)                                                # [npsr, kd+c, kd+m+1]
++        if kd:
++            L = self._dense_factor(H[:, :kd, :kd])
++            Zd = jsl.solve_triangular(L, H[:, :kd, kd:], lower=True)                 # [kd, m+1]
++            Zc = jsl.solve_triangular(L, jnp.swapaxes(H[:, kd:, :kd], 1, 2), lower=True)  # [kd, c]
++            Rm = H[:, kd:, kd:] - jnp.einsum("pki,pkj->pij", Zc, Zd)                  # [c, m+1]
++        else:
++            Rm = H
++        CNT, CNr = Rm[:, :, :m], Rm[:, :, m]
++        TNT = TNT.at[:, cols, :].set(CNT)
++        TNT = TNT.at[:, :, cols].set(jnp.swapaxes(CNT, 1, 2))
++        TNr = TNr.at[:, cols].set(CNr)
++        return TNT, TNr, rNr, logdet
+diff --git a/ATLAS/runner/build.py b/ATLAS/runner/build.py
+index 7ba7115..baf8bcd 100644
+--- a/ATLAS/runner/build.py
++++ b/ATLAS/runner/build.py
+@@ -184,7 +184,8 @@ def build_model(run, parsed, resolved):
+ 
+     wn_cfg = run["white_noise"]
+     ecorr = {"auto": None, True: True, False: False}[wn_cfg["include_ecorr"]]
+-    wn = mb.make_white_noise(stabilize_TNT=bool(wn_cfg["stabilize_TNT"]), include_ecorr=ecorr)
++    wn = mb.make_white_noise(stabilize_TNT=bool(wn_cfg["stabilize_TNT"]), include_ecorr=ecorr,
++                             batched_helpers=wn_cfg.get("batched_helpers", "auto"))
+     _wn_overrides(run, wn)
+     wn_lower, wn_upper = (jnp.asarray(x) for x in wn.get_prior_bounds())
+     wn_vec = wn.params_dict_to_vector(noise_dict) if noise_dict is not None else None
+@@ -249,6 +250,8 @@ def build_model(run, parsed, resolved):
+ 
+     log.info("built %s: %d pulsars, %d T-matrix columns, %d red-noise parameters",
+              run["run"]["name"], len(psrs), rn.nmodes, rn.model.upper_prior_lim_all.shape[0])
++    wn._batched_products()  # build it now, so the log says which path the noise products take
++    log.info("noise-weighted products: %s", wn.batched_helpers_status)
+     offset = None
+     if gtm_means is not None:
+         if tm_model is not None:
+diff --git a/ATLAS/runner/config.py b/ATLAS/runner/config.py
+index eaadcfb..c886f9a 100644
+--- a/ATLAS/runner/config.py
++++ b/ATLAS/runner/config.py
+@@ -81,7 +81,8 @@ DEFAULTS = {
+                       "parametrization": "klam"},
+         "design_matrix": {"columns": "all", "keep_offset": True},
+     },
+-    "white_noise": {"vary": False, "include_ecorr": "auto", "stabilize_TNT": False},
++    "white_noise": {"vary": False, "include_ecorr": "auto", "stabilize_TNT": False,
++                    "batched_helpers": "auto"},
+     "frequency_bins": {
+         "num_irn_bins": 30, "num_gwb_bins": 14, "num_dm_bins": 30,
+         "num_chrom_bins": 30, "num_det_bins": None, "use_pulsar_tspan": False,
+@@ -507,6 +508,8 @@ def validate_run(run, check_files=True):
+                         "(the stabilising shift biases ln Z)")
+         if custom:
+             errs.append("sampler.beta works with sampler.model: atlas only")
++    if run["white_noise"]["batched_helpers"] not in ("auto", True, False):
++        errs.append("white_noise.batched_helpers must be auto, true or false")
+     iwn = smp["init_white_noise"]
+     if iwn not in (None, "noise_dict"):
+         errs.append("sampler.init_white_noise must be null or noise_dict")
+diff --git a/ATLAS/runner/templates/run_config.yaml b/ATLAS/runner/templates/run_config.yaml
+index 6018cf9..b8a0009 100644
+--- a/ATLAS/runner/templates/run_config.yaml
++++ b/ATLAS/runner/templates/run_config.yaml
+@@ -78,6 +78,8 @@ white_noise:
+   vary: false                # false = fixed at data.noise_dict
+   include_ecorr: auto        # auto | true | false
+   stabilize_TNT: false
++  batched_helpers: auto      # auto | true | false: noise products for all pulsars at once
++                             #   (auto falls back to the per-pulsar loop where it cannot apply)
+ 
+ frequency_bins:
+   num_irn_bins: 30
+diff --git a/ATLAS/signals/factorized/chromatic.py b/ATLAS/signals/factorized/chromatic.py
+index 9e75715..72fec21 100644
+--- a/ATLAS/signals/factorized/chromatic.py
++++ b/ATLAS/signals/factorized/chromatic.py
+@@ -174,6 +174,7 @@ class ChromaticQuad:
+         to ~0 are zeroed.
+     """
+     is_extra_block = True
++    CHUNK_ROWS = 512   # TOA rows per chunk of the timing projection
+ 
+     def __init__(self, data, chrom_index=DEFAULT_CHROM_INDEX, log10_amp=0.0,
+                  project_timing=True, name="cquad", rel_tol=1e-8):
+@@ -198,10 +199,19 @@ class ChromaticQuad:
+         self._ratio = jnp.asarray(data.ref_over_radio_freqs)
+ 
+         if self.project_timing:
++            # Per-pulsar projections Q_p Q_p^T B_p as batched matrix products over
++            # row chunks (each inside one pulsar), not as an [n_toa, K, 4] array:
++            # K is the widest timing basis (hundreds of columns with DMX).
++            from ATLAS.nMatrix.batched import row_chunks
+             qs = [np.asarray(U, dtype=float) for U in data.Mmat]
+             kmax = max(q.shape[1] for q in qs)
+-            self._Q = jnp.asarray(np.concatenate(
+-                [np.pad(q, ((0, 0), (0, kmax - q.shape[1]))) for q in qs]))
++            Q = np.concatenate([np.pad(q, ((0, 0), (0, kmax - q.shape[1]))) for q in qs])
++            src, pos, chunk_psr = row_chunks([len(t) for t in data.toas], self.CHUNK_ROWS)
++            Q = np.concatenate([Q, np.zeros((1, kmax))])[src]
++            self._Qc = jnp.asarray(Q.reshape(-1, self.CHUNK_ROWS, kmax))     # [n_chunks, rows, K]
++            self._src = jnp.asarray(src)
++            self._pos = jnp.asarray(pos)
++            self._chunk_psr = jnp.asarray(chunk_psr)
+ 
+         self.psd_function, self.psd_reparam_helper = make_irn_model(
+             ridge, jnp.array([]), jnp.array([]),
+@@ -213,8 +223,12 @@ class ChromaticQuad:
+         B = self._T_raw * (self._ratio ** chrom_index[self._row_psr])[:, None]
+         norm2_raw = seg(B ** 2)                                           # [npsr, 4]
+         if self.project_timing:
+-            QtB = seg(self._Q[:, :, None] * B[:, None, :])                # [npsr, K, 4]
+-            B = B - jnp.einsum("nk,nkc->nc", self._Q, QtB[self._row_psr])
++            Bc = jnp.concatenate([B, jnp.zeros((1, 4), B.dtype)])[self._src]
++            Bc = Bc.reshape(self._Qc.shape[0], -1, 4)                       # [n_chunks, rows, 4]
++            QtB = jax.ops.segment_sum(jnp.einsum("crk,crj->ckj", self._Qc, Bc),
++                                      self._chunk_psr, num_segments=self.npsrs)  # [npsr, K, 4]
++            proj = jnp.einsum("crk,ckj->crj", self._Qc, QtB[self._chunk_psr])
++            B = B - proj.reshape(-1, 4)[self._pos]
+         norm2 = seg(B ** 2)
+         # Squared norms throughout, and the sqrt only of a guarded positive
+         # value: sqrt'(0) is inf, and the padding column is exactly zero, so an
+diff --git a/CHANGES_batched_helpers.md b/CHANGES_batched_helpers.md
+new file mode 100644
+index 0000000..2d462fb
+--- /dev/null
++++ b/CHANGES_batched_helpers.md
+@@ -0,0 +1,95 @@
++# Batched noise products and faster chromatic-index updates
++
++Branch `batched-white-helpers`, on top of `main` at b709755
++(PTAGlobalFitters/Atlas). The changes are left uncommitted so that
++`git diff` shows all of them; `batched_helpers.patch` (beside this folder in
++the zip) is the same diff.
++
++## What changed
++
++| file | change |
++|---|---|
++| `ATLAS/nMatrix/batched.py` (new) | `BatchedRedHelpers`: TNT, TNr, rNr, log\|N\| (log\|D\| with the timing model marginalised) for all pulsars in a fixed number of array operations; `.partial()` for updates of a few columns; `find_window_columns`; `row_chunks` |
++| `ATLAS/nMatrix/base.py` | `WhiteCov(batched_helpers='auto' \| True \| False)`; `get_red_helpers` and `get_red_helpers_partial` use the batched path where it applies; `batched_helpers_status` |
++| `ATLAS/signals/factorized/chromatic.py` | `ChromaticQuad`: the timing projection uses batched matrix products over row chunks instead of an `[n_toa, K, 4]` array (K = the widest timing basis) |
++| `ATLAS/model_builder.py` | `make_white_noise(..., batched_helpers='auto')` |
++| `ATLAS/runner/config.py`, `build.py`, `templates/run_config.yaml` | the `white_noise.batched_helpers` key (auto \| true \| false); the build logs which path is used |
++| `tests/test_batched_helpers.py` (new) | 76 tests |
++| `bench/bench_batched_helpers.py`, `bench/bench_chromatic.py` (new) | GPU benchmarks on a run's own data |
++| `README.md` | a paragraph under *Likelihood*, a row in *Package layout* |
++
++### How the batched path works
++1. White noise for every TOA comes from two gathers of the parameter vector.
++2. Each pulsar's TOAs are padded to whole chunks of 1024 rows, with zero
++   weight. NANOGrav 15-yr pads by 4.9%.
++3. ECORR (Sherman–Morrison per epoch) is done by segment sums over all epochs.
++4. Each pulsar's Gram matrix `[M_d | T | r]^T N^-1 [M_d | T | r]` comes from
++   one batched matrix product over the chunks, then a segment sum per pulsar.
++5. With `marg_timing`, "window" timing columns are marginalised exactly by
++   segment sums. These are columns with disjoint supports, each containing
++   whole ECORR epochs: DMX windows, found from the design matrix itself.
++   The remaining dense columns are handled by one batched Cholesky.
++
++The results are exact to rounding. The timing basis differs from ATLAS's
++`svd(M)` only by the constant `log|M'^T M'|`, which is subtracted.
++
++In `'auto'` mode the batched path falls back to the per-pulsar loop for fixed
++diagonal white noise or a rank-deficient design matrix. `True` raises instead
++of falling back; `False` always uses the loop.
++
++## Why a varied chromatic index was slow
++With the chromatic index sampled, every likelihood call rebuilds the chrom
++and cquad columns of `T` and their rows of `T^T N^-1 T` (`get_helpers_partial`).
++1. **Fixed.** The partial update was a per-pulsar Python loop. With
++   `marg_timing` it recomputed `N^-1 M`, `M^T N^-1 M` and its Cholesky for
++   every pulsar at every step. Those do not change when white noise is fixed.
++   With DMX this is about the cost of a full rebuild (~63 GFLOP on NG15).
++   It now uses the batched path: the window columns are handled by segment
++   sums, and only the new columns go through the dense Schur step.
++2. **Fixed.** `ChromaticQuad` projected out the timing model through an
++   `[n_toa, K, 4]` array. K is the widest timing basis: 423 on NG15, so about
++   9 GB per call, and again in the gradient. It now uses chunked matrix products.
++3. **Not changed.** `update_chrom_gp_basis` writes each block into `T` with
++   `.at[].set`, which copies the whole `T` per block. This is small next to 1–2.
++4. **Not changed.** `dm.varied_index` (as opposed to `chrom.varied_index`)
++   requires `white_noise.vary`, so it always takes the full rebuild and
++   samples the white-noise parameters too.
++
++## Tests (CPU, this machine)
++- `tests/test_batched_helpers.py`: 76 passed.
++- The partial-update and chromatic tests (`test_smart_chrom_basis_update.py`,
++  `test_chromatic.py`) now go through the batched path, and pass.
++- Whole suite without `test_astro_inference.py`: 349 passed, 10 skipped,
++  1 xfailed, 1 failed. The failure, `test_astro_priors.py::test_jit_and_gradient`,
++  also fails on unmodified `main`.
++- `test_astro_inference.py -m "not slow"`: 23 passed, 2 skipped, the same as on
++  unmodified `main`. `test_posterior_agrees_with_pandora` (`slow`: two
++  40,000-step PTMCMC chains on CPU) was not run to the end. It computes the
++  white-noise products once before sampling, so this change does not touch
++  its run time.
++
++Not tested here: the GPU speed of this integrated code. The ~20× numbers in
++the README were measured with a prototype of the same algorithm.
++
++## To use it
++- **A separate environment:** `pip install -e .` in this folder.
++- **Your existing installed ATLAS** (keeps your local pseudo-prior and
++  t-process edits): from `site-packages`, run
++  `git apply --include='ATLAS/*' batched_helpers.patch`. Back up `ATLAS/` first.
++- **The NG20 checkout:** run
++  `git apply --include='ATLAS/*' --exclude='ATLAS/runner/*' --ignore-whitespace batched_helpers.patch`.
++  The runner files differ there; the batched path is on by default anyway.
++
++`datasets/` (1.4 GB) and `.git` are not in the zip. Take them from a clone of
++the repository if needed. `tests/fixtures/data` is included.
++
++## To run on the GPU
++```bash
++python bench/bench_batched_helpers.py CONFIG.yaml   # batched vs loop on a run's data
++python bench/bench_chromatic.py NG20_CONFIG.yaml --nuts 50
++pytest tests/test_batched_helpers.py
++```
++`bench_chromatic.py` times the potential with the chromatic index sampled and
++fixed, then each piece: the basis update, the cquad rebuild (new and the
++former `[n,K,4]` form), the partial update, and the full rebuild, for both the
++batched path and the former loop.
+diff --git a/README.md b/README.md
+index bf8cc8a..1aed5b8 100644
+--- a/README.md
++++ b/README.md
+@@ -203,6 +203,32 @@ leapfrog step, over TOA-length arrays, and that rebuild dominates the cost of a
+ joint fit. `bench/bench_gradient.py` measures the ratio for a given
+ configuration.
+ 
++By default (`WhiteCov(batched_helpers='auto')`, runner key
++`white_noise.batched_helpers`) the helpers are formed for all pulsars at once
++by `nMatrix/batched.py` instead of a Python loop over pulsars:
++
++- each pulsar's TOAs are padded to whole chunks of rows (zero weight), so every
++  per-pulsar Gram matrix comes from one batched matrix product and a segment sum;
++- ECORR (Sherman–Morrison per epoch) is a segment sum over the epochs of all
++  pulsars;
++- with `marg_timing=True`, timing columns with disjoint supports that contain
++  whole ECORR epochs (DMX windows: 7410 of the 8573 timing columns of NANOGrav
++  15-yr) are marginalised as infinite-prior rank-one updates by segment sums,
++  found from the design matrix rather than its labels, and the remaining dense
++  columns (≤ 25 per pulsar there) by one batched Cholesky.
++
++The products agree with the loop to rounding (`tests/test_batched_helpers.py`).
++On NANOGrav 15-yr with sampled white noise (H200, measured with a prototype
++of this code) a rebuild takes 1.3 ms
++instead of 26 ms and its gradient 3.5 ms instead of 62 ms; without DMX, 0.75 ms
++instead of 7.5 ms. The partial update used when only the chromatic-GP columns
++move (`get_red_helpers_partial`) takes the same path. `'auto'` falls back to
++the loop for fixed diagonal white noise or a rank-deficient design matrix
++(`WhiteCov.batched_helpers_status` says which); `True` insists, `False`
++always loops. `bench/bench_batched_helpers.py CONFIG` compares the two on a
++run's data, `bench/bench_chromatic.py CONFIG` breaks down a run with a sampled
++chromatic index.
++
+ Three entry points consume the helpers:
+ 
+ - `ln_likelihood_curn` marginalises all coefficients with a diagonal `φ`, i.e.
+@@ -424,7 +450,8 @@ elementwise, and is intended as a gate before refactoring.
+ | `data.py` | 143 | `PTA_Data`: arrays plus run configuration |
+ | `model_builder.py` | 122 | `ModelBuilder`: the construction API |
+ | `model.py` | 123 | `model_maker`: the NumPyro model |
+-| `nMatrix/base.py` | 1192 | white-noise covariance and its solves |
++| `nMatrix/base.py` | 1470 | white-noise covariance and its solves |
++| `nMatrix/batched.py` | 431 | the helpers for all pulsars at once (`batched_helpers`) |
+ | `signals/factorized/base.py` | 1518 | `Red`, `GaussianTiming`, `SuperSignal`, the likelihoods |
+ | `parameterized.py` | 1623 | `φ` assembly and inversion |
+ | `signals/signals_utils.py` | 565 | model-string parser, column bookkeeping, timing SVD |
+diff --git a/bench/bench_batched_helpers.py b/bench/bench_batched_helpers.py
+new file mode 100644
+index 0000000..e67aeb9
+--- /dev/null
++++ b/bench/bench_batched_helpers.py
+@@ -0,0 +1,127 @@
++#!/usr/bin/env python
++"""Batched noise-weighted products against the per-pulsar loop, on real data.
++
++    python bench/bench_batched_helpers.py CONFIG.yaml [--run NAME] [--rows 1024] [--repeat 20]
++
++CONFIG is any atlas-run config; the run is built with sampled white noise
++(``white_noise.vary: true``), which is when the products are rebuilt at every
++step.  Prints and writes (bench_batched_helpers_<host>_<time>.json):
++
++* agreement of TNT, TNr, rNr, log|D| and of the gradient of a test likelihood
++  with respect to the white-noise parameters, at the noise dictionary and at
++  three prior draws;
++* time of the products and of that gradient for ``batched_helpers=True`` and
++  ``False`` (first call includes compilation);
++* the batched layout: padding, dense timing columns, window (DMX-like) columns.
++
++With a prototype of this code, on NANOGrav 15-yr (67 pulsars, 674,683 TOAs, 28 red-noise columns, timing
++marginalised) on an H200: products 26.1 -> 1.3 ms, gradient 61.9 -> 3.5 ms; with
++the DMX columns removed from the timing model, 7.5 -> 0.75 ms and 20.4 -> 2.8 ms.
++"""
++from __future__ import annotations
++
++import argparse
++import copy
++import json
++import os
++import socket
++import time
++
++os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
++os.environ.setdefault("JAX_ENABLE_X64", "true")
++
++import numpy as np
++import jax
++import jax.numpy as jnp
++
++
++def block(x):
++    return jax.tree_util.tree_map(lambda a: a.block_until_ready() if hasattr(a, "block_until_ready") else a, x)
++
++
++def timeit(fn, *a, repeat=20, min_time=1.0):
++    t = time.perf_counter()
++    block(fn(*a))
++    first = time.perf_counter() - t
++    times, t0 = [], time.perf_counter()
++    while len(times) < repeat or (time.perf_counter() - t0 < min_time and len(times) < 1000):
++        t = time.perf_counter()
++        block(fn(*a))
++        times.append(time.perf_counter() - t)
++    return first, float(np.median(times))
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("config")
++    ap.add_argument("--run", default=None)
++    ap.add_argument("--rows", type=int, default=1024)
++    ap.add_argument("--repeat", type=int, default=20)
++    opt = ap.parse_args()
++
++    from ATLAS.nMatrix.batched import BatchedRedHelpers
++    from ATLAS.runner.build import build_model
++    from ATLAS.runner.config import expand_runs, load_config, validate_run
++
++    runs = expand_runs(load_config(opt.config))
++    run = copy.deepcopy(next(r for r in runs if r["run"]["name"] == opt.run) if opt.run else runs[0])
++    run["white_noise"]["vary"] = True
++    run["sampler"]["init_white_noise"] = None
++    b = build_model(run, *validate_run(run))
++    rn, N = b.rn, b.rn.data.Nmat
++    T = jnp.asarray(rn.get_Fmat_concat)
++    r = jnp.asarray(b.residuals)
++    w0 = jnp.asarray(b.wn_vec)
++    fh = BatchedRedHelpers(N, rows=opt.rows)
++    out = dict(host=socket.gethostname(), device=str(jax.devices()[0]), run=run["run"]["name"],
++               n_psr=int(N.npulsars), n_toa=int(N.total_ntoas), T_columns=int(T.shape[1]),
++               n_wn=int(w0.size), marg=bool(N.marg), padding=fh.padding, dense_columns_max=fh.kd,
++               window_columns=int(sum(fh.n_window_columns)), checks=[])
++    print({k: v for k, v in out.items() if k != "checks"}, flush=True)
++
++    m = T.shape[1]
++    k = jnp.repeat(jnp.arange(1, m // 2 + 1), 2)[:m]
++    phi = 1e-13 * k ** (-13.0 / 3.0)
++
++    def lnl(h):  # a marginal likelihood with a red power law: something to differentiate
++        TNT, TNr, rNr, logdet = h
++        L = jnp.linalg.cholesky(TNT + jnp.diag(1.0 / phi)[None])
++        y = jax.scipy.linalg.solve_triangular(L, TNr[..., None], lower=True)[..., 0]
++        return -0.5 * (rNr - jnp.sum(y ** 2) + logdet + TNT.shape[0] * jnp.sum(jnp.log(phi))
++                       + 2 * jnp.sum(jnp.log(jnp.diagonal(L, axis1=1, axis2=2))))
++
++    fns = {}
++    for tag, flag in (("batched", True), ("loop", False)):
++        def h(w, flag=flag):
++            N.batched_helpers = flag
++            return N.get_red_helpers(T, r, w)
++        fns[tag] = (jax.jit(h), jax.jit(jax.grad(lambda w, h=h: lnl(h(w)))))
++        block(fns[tag][0](w0))          # trace now, while the flag is set
++        block(fns[tag][1](w0))
++
++    draws = [w0] + [jnp.asarray(N.prior_draw(uniform_efac=False)) for _ in range(3)]
++    for i, w in enumerate(draws):
++        a, c = fns["loop"][0](w), fns["batched"][0](w)
++        ga, gc = fns["loop"][1](w), fns["batched"][1](w)
++        rel = lambda x, y: float(jnp.max(jnp.abs(x - y)) / jnp.max(jnp.abs(x)))
++        row = dict(draw="noise_dict" if i == 0 else f"prior_{i}", TNT_rel=rel(a[0], c[0]),
++                   TNr_rel=rel(a[1], c[1]), rNr_abs=float(a[2] - c[2]), logdet_abs=float(a[3] - c[3]),
++                   lnl_abs=float(lnl(a) - lnl(c)), grad_rel=rel(ga, gc))
++        out["checks"].append(row)
++        print(row, flush=True)
++
++    for tag in ("loop", "batched"):
++        for what, f in zip(("products", "gradient"), fns[tag]):
++            first, med = timeit(f, w0, repeat=opt.repeat)
++            out[f"{tag}_{what}_ms"] = 1e3 * med
++            print(f"  {tag:8s} {what:9s} {1e3 * med:9.3f} ms   (first {first:.1f} s)", flush=True)
++    print(f"speed-up: products {out['loop_products_ms'] / out['batched_products_ms']:.1f}x, "
++          f"gradient {out['loop_gradient_ms'] / out['batched_gradient_ms']:.1f}x")
++    f = f"bench_batched_helpers_{socket.gethostname().split('.')[0]}_{time.strftime('%Y%m%d-%H%M%S')}.json"
++    with open(f, "w") as fh_:
++        json.dump(out, fh_, indent=1)
++    print("wrote", f)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/bench/bench_chromatic.py b/bench/bench_chromatic.py
+new file mode 100644
+index 0000000..f1ddca4
+--- /dev/null
++++ b/bench/bench_chromatic.py
+@@ -0,0 +1,194 @@
++#!/usr/bin/env python
++"""Where the time goes when the chromatic-GP index is sampled.
++
++    python bench/bench_chromatic.py CONFIG.yaml [--run NAME] [--nuts 50] [--repeat 20]
++
++CONFIG is an atlas-run config whose run has ``model.signals.chrom.varied_index:
++true`` (default: the first such run).  On the data of that run it times, value
++and gradient:
++
++  potential          the run's log density; and the same run with the index fixed
++  basis              update_chrom_gp_basis (chrom rescale + cquad rebuild)
++  cquad              ChromaticQuad.basis_from_index alone, and the former
++                     [n_toa, K, 4] projection it replaces (for comparison)
++  partial            get_helpers_partial: TNT / TNr after the chromatic columns
++                     moved (what each step recomputes with fixed white noise)
++  full               get_helpers: the full rebuild, for reference
++
++the helper rows for the batched path and, if this ATLAS has it, for the former
++per-pulsar loop (``batched_helpers=False``).  ``--nuts N`` adds a short NUTS run
++(N warmup + N samples) to get the steps per sample.  Writes
++bench_chromatic_<host>_<time>.json in the working directory.
++"""
++from __future__ import annotations
++
++import argparse
++import copy
++import json
++import os
++import socket
++import time
++
++os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
++os.environ.setdefault("JAX_ENABLE_X64", "true")
++
++import numpy as np
++import jax
++import jax.numpy as jnp
++import jax.flatten_util
++import jax.random as jr
++
++
++def block(x):
++    return jax.tree_util.tree_map(lambda a: a.block_until_ready() if hasattr(a, "block_until_ready") else a, x)
++
++
++def timeit(fn, *a, repeat=20, min_time=1.0):
++    """(first call incl. compilation, median of later calls), seconds."""
++    t = time.perf_counter()
++    block(fn(*a))
++    first = time.perf_counter() - t
++    times, t0 = [], time.perf_counter()
++    while len(times) < repeat or (time.perf_counter() - t0 < min_time and len(times) < 1000):
++        t = time.perf_counter()
++        block(fn(*a))
++        times.append(time.perf_counter() - t)
++    return first, float(np.median(times))
++
++
++def peak_gb():
++    try:
++        return jax.devices()[0].memory_stats().get("peak_bytes_in_use", 0) / 1e9
++    except Exception:
++        return None
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
++    ap.add_argument("config")
++    ap.add_argument("--run", default=None)
++    ap.add_argument("--nuts", type=int, default=0)
++    ap.add_argument("--repeat", type=int, default=20)
++    opt = ap.parse_args()
++
++    from numpyro.infer import MCMC, NUTS
++    from numpyro.infer.util import initialize_model
++    from ATLAS.runner.build import build_model
++    from ATLAS.runner.config import expand_runs, load_config, validate_run
++    from ATLAS.runner.execute import _model_and_args
++
++    runs = expand_runs(load_config(opt.config))
++    if opt.run:
++        run = next(r for r in runs if r["run"]["name"] == opt.run)
++    else:
++        run = next((r for r in runs if r["model"]["signals"]["chrom"]["varied_index"]), runs[0])
++    run = copy.deepcopy(run)
++    run["sampler"].update(num_chains=1, progress_bar=False)
++    out = dict(host=socket.gethostname(), device=str(jax.devices()[0]), jax=jax.__version__,
++               config=opt.config, run=run["run"]["name"], rows=[])
++    print(f"run {out['run']} on {out['device']}", flush=True)
++
++    t = time.perf_counter()
++    b = build_model(run, *validate_run(run))
++    out["build_s"] = time.perf_counter() - t
++    rn = b.rn
++    N = rn.data.Nmat
++    T0 = rn.get_Fmat_concat
++    raw = jnp.asarray(b.residuals)
++    out.update(n_psr=int(rn.data.npsrs), n_toa=int(T0.shape[0]), T_columns=int(T0.shape[1]),
++               chrom_columns=int(len(rn.chrom_gp_cols)), chrom_blocks=list(rn.chrom_gp_names),
++               timing_columns_max=int(max(np.asarray(U).shape[1] for U in rn.data.Mmat)),
++               white_noise_varied=bool(run["white_noise"]["vary"]),
++               batched=getattr(N, "batched_helpers_status", "n/a (this ATLAS has no batched helpers)"))
++    print({k: v for k, v in out.items() if k != "rows"}, flush=True)
++
++    def row(name, f, x):
++        first, med = timeit(f, x, repeat=opt.repeat)
++        out["rows"].append(dict(name=name, first_s=first, ms=1e3 * med))
++        print(f"  {name:44s} {1e3 * med:10.3f} ms   (first {first:6.1f} s)", flush=True)
++
++    # ---- the log density, index sampled and fixed ------------------------------
++    for label, varied in (("potential grad, index sampled", True), ("potential grad, index fixed", False)):
++        r = copy.deepcopy(run)
++        r["model"]["signals"]["chrom"]["varied_index"] = varied
++        bb = b if varied else build_model(r, *validate_run(r))
++        model, args = _model_and_args(r, bb)
++        info = initialize_model(jr.key(0), model, model_kwargs=args, dynamic_args=True)
++        pot = info.potential_fn(**args)
++        flat, unravel = jax.flatten_util.ravel_pytree(info.param_info.z)
++        row(label, jax.jit(jax.grad(lambda v: pot(unravel(v)))), flat)
++        if varied and opt.nuts:
++            mcmc = MCMC(NUTS(model, **dict(r["sampler"]["nuts"])), num_warmup=opt.nuts,
++                        num_samples=opt.nuts, num_chains=1, progress_bar=False, jit_model_args=True)
++            t = time.perf_counter()
++            mcmc.run(jr.key(1), extra_fields=("num_steps",), **args)
++            block(mcmc.get_samples())
++            out["nuts_s"] = time.perf_counter() - t
++            out["nuts_steps_per_sample"] = float(np.mean(np.asarray(mcmc.get_extra_fields()["num_steps"])))
++            print(f"  NUTS {opt.nuts}+{opt.nuts}: {out['nuts_s']:.1f} s, "
++                  f"{out['nuts_steps_per_sample']:.0f} steps/sample (incl. compilation)", flush=True)
++
++    # ---- pieces -------------------------------------------------------------------
++    chi0 = jnp.asarray(rn.signal_map[rn.chrom_gp_names[0]].chrom_ref_index) + 0.1
++    U = jnp.asarray(np.random.default_rng(0).normal(size=(rn.chrom_gp_cols.size,)))
++
++    def basis(chi):
++        return rn.update_chrom_gp_basis(chrom_gp_index=chi, red_noise_basis=T0)
++
++    row("basis: update_chrom_gp_basis", jax.jit(basis), chi0)
++    row("basis: grad", jax.jit(jax.grad(lambda c: jnp.sum(basis(c)[:, rn.chrom_gp_cols] @ U))), chi0)
++
++    if "cquad" in rn.signal_map:
++        cq = rn.signal_map["cquad"]
++        row("cquad: basis_from_index", jax.jit(cq.basis_from_index), chi0)
++        row("cquad: grad", jax.jit(jax.grad(lambda c: jnp.sum(cq.basis_from_index(c) ** 2))), chi0)
++        if cq.project_timing:
++            # the former implementation: an [n_toa, K, 4] product, segment-summed
++            qs = [np.asarray(q, float) for q in rn.data.Mmat]
++            kmax = max(q.shape[1] for q in qs)
++            Q = jnp.asarray(np.concatenate([np.pad(q, ((0, 0), (0, kmax - q.shape[1]))) for q in qs]))
++            rp = cq._row_psr
++            seg = lambda x: jax.ops.segment_sum(x, rp, num_segments=cq.npsrs)
++
++            def old(c):
++                B = cq._T_raw * (cq._ratio ** c[rp])[:, None]
++                QtB = seg(Q[:, :, None] * B[:, None, :])
++                return B - jnp.einsum("nk,nkc->nc", Q, QtB[rp])
++            row("cquad: former [n,K,4] projection", jax.jit(old), chi0)
++            row("cquad: former projection, grad", jax.jit(jax.grad(lambda c: jnp.sum(old(c) ** 2))), chi0)
++            del Q
++
++    kw = {}
++    if not rn.fixed_res:
++        kw["reff"] = raw
++    if not rn.fixed_wn:
++        kw["white_noise_params"] = jnp.asarray(b.wn_vec)
++    base = rn.get_helpers(red_noise_basis=T0, **kw)
++
++    def scal(h):
++        TNT, TNr = h[0], h[1]
++        return jnp.sum(TNT[:, rn.chrom_gp_cols] ** 2) / jnp.max(jnp.abs(TNT)) ** 2 + jnp.sum(TNr ** 2)
++
++    def helper_rows(tag):
++        part = lambda c: rn.get_helpers_partial(red_noise_basis=basis(c), base_helpers=base, **kw)
++        full = lambda c: rn.get_helpers(red_noise_basis=basis(c), **kw)
++        row(f"partial [{tag}]", jax.jit(part), chi0)
++        row(f"partial grad [{tag}]", jax.jit(jax.grad(lambda c: scal(part(c)))), chi0)
++        row(f"full get_helpers [{tag}]", jax.jit(full), chi0)
++
++    helper_rows("batched" if hasattr(N, "batched_helpers") else "this ATLAS")
++    if hasattr(N, "batched_helpers"):
++        N.batched_helpers = False                      # the former per-pulsar loop
++        rn._partial_cores = {}
++        rn.get_helpers = rn._get_helpers()
++        helper_rows("per-pulsar loop")
++    out["peak_memory_gb"] = peak_gb()
++
++    f = f"bench_chromatic_{socket.gethostname().split('.')[0]}_{time.strftime('%Y%m%d-%H%M%S')}.json"
++    with open(f, "w") as fh:
++        json.dump(out, fh, indent=1)
++    print("wrote", f)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_batched_helpers.py b/tests/test_batched_helpers.py
+new file mode 100644
+index 0000000..cdd36e8
+--- /dev/null
++++ b/tests/test_batched_helpers.py
+@@ -0,0 +1,497 @@
++"""Batched noise-weighted products (``ATLAS.nMatrix.batched``).
++
++``WhiteCov.get_red_helpers`` with ``batched_helpers`` 'auto'/True forms
++TNT, TNr, rNr and log|N| (log|D| when the timing model is marginalised) for
++all pulsars at once, and marginalises DMX-like "window" timing columns by
++segment sums.  Pinned here:
++
++1. against a dense float64 reference (``harness.noise_blocks``, ATLAS's log|D|
++   convention), with and without ECORR, marginalisation and DMX windows,
++   including an ECORR epoch that straddles two windows;
++2. against the per-pulsar loop (``batched_helpers=False``) at random white
++   noise, values and gradients with respect to the white-noise parameters,
++   under jit and vmap, and for every chunk size;
++3. window detection on the design matrix, without labels;
++4. fallbacks and options: fixed diagonal white noise, stabilize_TNT, bad
++   values, the status string, and the runner's ``white_noise.batched_helpers``;
++5. ``model_maker`` with sampled white noise: the same log density and gradient
++   through either path.
++"""
++from __future__ import annotations
++
++import dataclasses
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++import jax
++import jax.numpy as jnp
++from numpyro.infer.util import log_density
++
++from . import harness as H
++from .fixtures.synthetic import make_synth_pta
++from ATLAS.data import PTA_Data
++from ATLAS.model import model_maker
++from ATLAS.nMatrix.base import WhiteCov
++from ATLAS.nMatrix.batched import BatchedRedHelpers, NotBatchable, find_window_columns
++
++TIGHT = 1e-10
++
++
++def rel(a, b):
++    a, b = np.asarray(a, float), np.asarray(b, float)
++    return np.max(np.abs(a - b)) / max(np.max(np.abs(b)), 1e-300)
++
++
++# --------------------------------------------------------------------------- #
++#  Fixtures: synthetic pulsars, optionally with DMX windows
++# --------------------------------------------------------------------------- #
++
++def sessions(toas, gap=3600.0):
++    """Session index of each TOA (TOAs closer than `gap` seconds share one)."""
++    order = np.argsort(toas)
++    brk = np.concatenate([[0], np.cumsum(np.diff(toas[order]) > gap)])
++    out = np.empty(toas.size, int)
++    out[order] = brk
++    return out
++
++
++def with_dmx(psr, window_days=100.0, split=False):
++    """Replace the dense DM column by DMX windows of `window_days`.
++
++    Each window holds whole observing sessions (whole ECORR epochs); with
++    `split`, one TOA of a multi-TOA session is moved to the previous window, so
++    that session's epoch straddles two windows.
++    """
++    t = np.asarray(psr.toas)
++    s = sessions(t)
++    start = np.array([t[s == k].min() for k in range(s.max() + 1)])[s]
++    w = np.unique(np.floor((start - start.min()) / (window_days * 86400.0)), return_inverse=True)[1]
++    if split:
++        k = next(k for k in range(s.max() + 1) if (s == k).sum() > 1 and w[s == k][0] > 0)
++        i = np.flatnonzero(s == k)[0]
++        w[i] -= 1
++    V = np.zeros((t.size, w.max() + 1))
++    V[np.arange(t.size), w] = (1400.0 / np.asarray(psr.freqs)) ** 2
++    M = np.hstack([np.asarray(psr.Mmat)[:, :-1], V])   # the last synthetic column is the DM one
++    return dataclasses.replace(psr, Mmat=M), np.arange(psr.Mmat.shape[1] - 1, M.shape[1])
++
++
++# kind -> (marg, ecorr, dmx, split, toas_per_session, diag)
++KINDS = {
++    "ecorr":            (False, True,  False, False, 3, False),
++    "no-ecorr":         (False, False, False, False, 3, False),
++    "marg":             (True,  True,  False, False, 3, False),
++    "marg-dmx":         (True,  True,  True,  False, 3, False),
++    "marg-dmx-split":   (True,  True,  True,  True,  3, False),
++    "marg-dmx-noecorr": (True,  False, True,  False, 3, False),
++    "no-epochs":        (False, False, False, False, 1, False),
++    "no-epochs-marg":   (True,  False, False, False, 1, False),
++}
++
++
++def setup(kind, npsr=3, batched="auto"):
++    marg, ecorr, dmx, split, tps, diag = KINDS[kind] if kind in KINDS else (False, False, False, False, 3, True)
++    psrs = make_synth_pta(npsr, toas_per_session=tps)
++    if tps == 1 and marg:
++        # one radio frequency per pulsar: the DM column equals the offset up to a factor,
++        # so drop it (a rank-deficient design matrix is covered by its own test)
++        psrs = [dataclasses.replace(p, Mmat=np.asarray(p.Mmat)[:, :-1]) for p in psrs]
++    if dmx:
++        psrs = [with_dmx(p, split=split)[0] for p in psrs]
++    data = PTA_Data(psrs, num_gwb_bins=4, num_irn_bins=6, linear_timing=True,
++                    marg_timing=marg, diag_white_cov=diag, dm_ref_freq=H.DM_REF_FREQ)
++    wn = WhiteCov(data=data, stabilize_TNT=False, include_ecorr=ecorr, batched_helpers=batched)
++    wn_vec = None if diag else H.white_noise_vector(psrs, ecorr)
++    return psrs, wn, wn_vec, ecorr
++
++
++def basis(psrs, ncol=9, seed=0):
++    rng = np.random.default_rng(seed)
++    f = np.arange(1, ncol // 2 + 1) / 3e8
++    blocks = [np.hstack([H.ref.fourier_basis(p.toas, f),
++                         rng.normal(size=(len(p.toas), ncol - 2 * f.size))]) for p in psrs]
++    return jnp.asarray(np.vstack(blocks))
++
++
++def residuals(psrs):
++    return jnp.concat([jnp.asarray(p.residuals) for p in psrs])
++
++
++def random_wn(wn, seed):
++    """White noise away from the harness values: EFAC 0.5-2, log10 EQUAD/ECORR in [-8, -6]."""
++    rng = np.random.default_rng(seed)
++    out = []
++    for cov in wn.cov_matrices:
++        nb = cov.n_backends
++        out += list(rng.uniform(0.5, 2.0, nb)) + list(rng.uniform(-8, -6, nb))
++        if cov.include_ecorr:
++            out += list(rng.uniform(-8, -6, nb))
++    return jnp.asarray(out)
++
++
++def dense_inv_and_logdet(cov, p, ecorr):
++    """Dense C^{-1} and ATLAS's log|C| (log|N| + log|U^T N^-1 U| + Mprior when marginalised)."""
++    N = H.noise_blocks(SimpleNamespace(psrs=[p], include_ecorr=ecorr))[0]
++    Ni = np.linalg.inv(N)
++    logdet = np.linalg.slogdet(N)[1]
++    if cov.marg:
++        M = np.asarray(cov.Mmat, float)
++        K = M.T @ Ni @ M
++        Ni = Ni - Ni @ M @ np.linalg.solve(K, M.T @ Ni)
++        logdet = logdet + np.linalg.slogdet(K)[1] + float(cov.Mprior)
++    return Ni, logdet
++
++
++# --------------------------------------------------------------------------- #
++#  1. Against the dense reference
++# --------------------------------------------------------------------------- #
++
++@pytest.mark.parametrize("kind", list(KINDS))
++def test_matches_dense_reference(kind):
++    psrs, wn, wn_vec, ecorr = setup(kind, batched=True)
++    T, r = basis(psrs), residuals(psrs)
++    TNT, TNr, rNr, logdet = wn.get_red_helpers(T, r, wn_vec)
++    assert wn.batched_helpers_status == "batched"
++    T, r = np.asarray(T), np.asarray(r)
++    want_rNr = want_logdet = 0.0
++    for i, (cov, s, e) in enumerate(zip(wn.cov_matrices, wn.toa_starts, wn.toa_ends)):
++        Ci, ld = dense_inv_and_logdet(cov, psrs[i], ecorr)
++        assert rel(TNT[i], T[s:e].T @ Ci @ T[s:e]) < TIGHT
++        assert rel(TNr[i], T[s:e].T @ Ci @ r[s:e]) < TIGHT
++        want_rNr += r[s:e] @ Ci @ r[s:e]
++        want_logdet += ld
++    assert rel(rNr, want_rNr) < TIGHT
++    assert abs(float(logdet) - want_logdet) < 1e-9 * abs(want_logdet)
++    assert np.array_equal(np.asarray(TNT), np.swapaxes(np.asarray(TNT), 1, 2))
++
++
++def test_dmx_windows_are_used():
++    """With DMX columns, those columns leave the dense block."""
++    psrs, wn, wn_vec, _ = setup("marg-dmx", batched=True)
++    b = BatchedRedHelpers(wn)
++    for p, nw, nd in zip(psrs, b.n_window_columns, b.n_dense_columns):
++        assert nw > 10 and nd == p.Mmat.shape[1] - nw
++    assert b.kd == max(b.n_dense_columns)
++
++
++# --------------------------------------------------------------------------- #
++#  2. Against the loop: values, gradients, jit, vmap, chunk sizes
++# --------------------------------------------------------------------------- #
++
++def both_paths(wn, T, r, w):
++    wn.batched_helpers = True
++    a = wn.get_red_helpers(T, r, w)
++    wn.batched_helpers = False
++    b = wn.get_red_helpers(T, r, w)
++    wn.batched_helpers = True
++    return a, b
++
++
++def scalar(h, seed=3):
++    """A smooth scalar of all four outputs (stands in for a likelihood)."""
++    TNT, TNr, rNr, logdet = h
++    k = np.random.default_rng(seed)
++    U = jnp.asarray(k.normal(size=TNT.shape))
++    u = jnp.asarray(k.normal(size=TNr.shape))
++    s = 1.0 / jnp.max(jnp.abs(TNT))
++    return jnp.sum(U * TNT) * s + jnp.sum(u * TNr) * jnp.sqrt(s) + 1e-3 * rNr - 0.5 * logdet
++
++
++@pytest.mark.parametrize("kind", list(KINDS))
++@pytest.mark.parametrize("seed", [0, 1])
++def test_matches_loop_at_random_white_noise(kind, seed):
++    psrs, wn, _, _ = setup(kind)
++    T, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, seed)
++    a, b = both_paths(wn, T, r, w)
++    for x, y, what in zip(a, b, ("TNT", "TNr", "rNr", "logdet")):
++        assert rel(x, y) < TIGHT, what
++
++
++@pytest.mark.parametrize("kind", ["ecorr", "marg", "marg-dmx", "marg-dmx-split", "no-epochs-marg"])
++def test_gradient_matches_loop(kind):
++    psrs, wn, _, _ = setup(kind)
++    T, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, 5)
++    grads = []
++    for flag in (True, False):
++        wn.batched_helpers = flag
++        f = jax.jit(jax.grad(lambda v: scalar(wn.get_red_helpers(T, r, v))))
++        grads.append(np.asarray(f(w)))
++    assert np.isfinite(grads[0]).all()
++    assert rel(grads[0], grads[1]) < 1e-8
++
++
++@pytest.mark.parametrize("rows", [1, 7, 64, 100000])
++def test_chunk_size_does_not_matter(rows):
++    psrs, wn, _, _ = setup("marg-dmx")
++    T, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, 2)
++    ref = BatchedRedHelpers(wn, rows=1024)(T, r, w)
++    got = BatchedRedHelpers(wn, rows=rows)(T, r, w)
++    for x, y in zip(got, ref):
++        assert rel(x, y) < 1e-12
++
++
++def test_windows_off_gives_the_same_products():
++    psrs, wn, _, _ = setup("marg-dmx")
++    T, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, 4)
++    a = BatchedRedHelpers(wn, windows=True)(T, r, w)
++    b = BatchedRedHelpers(wn, windows=False)(T, r, w)
++    for x, y in zip(a, b):
++        assert rel(x, y) < TIGHT
++
++
++def test_vmap_over_white_noise():
++    psrs, wn, _, _ = setup("marg-dmx")
++    T, r = basis(psrs), residuals(psrs)
++    W = jnp.stack([random_wn(wn, s) for s in range(3)])
++    f = jax.jit(jax.vmap(lambda v: scalar(wn.get_red_helpers(T, r, v))))
++    got = np.asarray(f(W))
++    want = np.array([float(scalar(wn.get_red_helpers(T, r, v))) for v in W])
++    assert rel(got, want) < 1e-12
++
++
++def test_padding_and_layout():
++    psrs, wn, _, _ = setup("marg-dmx")
++    b = BatchedRedHelpers(wn, rows=64)
++    lens = [len(p.toas) for p in psrs]
++    assert b.npad == sum(-(-n // 64) * 64 for n in lens)
++    assert b.padding >= 1.0
++    assert int(jnp.sum(b.pad_mask)) == sum(lens)
++
++
++# --------------------------------------------------------------------------- #
++#  3. Window detection
++# --------------------------------------------------------------------------- #
++
++def epochs_of(psr):
++    s = sessions(np.asarray(psr.toas), gap=1.0)  # the ECORR threshold
++    counts = np.bincount(s)
++    keep = counts[s] > 1
++    ids = np.unique(s[keep], return_inverse=True)[1]
++    te = np.full(s.size, ids.max() + 1 if ids.size else 0)
++    te[keep] = ids
++    return te, (ids.max() + 1 if ids.size else 0)
++
++
++def test_find_window_columns_finds_exactly_the_dmx_columns():
++    psr = make_synth_pta(1)[0]
++    p, dmx = with_dmx(psr)
++    te, ne = epochs_of(p)
++    got = find_window_columns(p.Mmat, te, ne)
++    assert set(got) == set(dmx)
++
++
++def test_find_window_columns_skips_windows_that_split_an_epoch():
++    psr = make_synth_pta(1)[0]
++    p, dmx = with_dmx(psr, split=True)
++    te, ne = epochs_of(p)
++    got = set(find_window_columns(p.Mmat, te, ne))
++    assert got < set(dmx) and len(set(dmx) - got) == 2   # the two windows sharing the epoch
++
++
++def test_find_window_columns_no_windows():
++    """A design matrix of dense columns only: at most one column is taken (any single
++    column is a valid one-window set), and never two overlapping ones."""
++    psr = make_synth_pta(1)[0]
++    te, ne = epochs_of(psr)
++    got = find_window_columns(psr.Mmat, te, ne)
++    assert len(got) <= 1
++
++
++# --------------------------------------------------------------------------- #
++#  4. Fallbacks and options
++# --------------------------------------------------------------------------- #
++
++def test_auto_falls_back_for_fixed_diagonal_white_noise():
++    psrs, wn, _, _ = setup("diag")
++    T, r = basis(psrs), residuals(psrs)
++    a = wn.get_red_helpers(T, r, None)
++    assert wn.batched_helpers_status.startswith("loop (fixed diagonal")
++    wn.batched_helpers = False
++    b = wn.get_red_helpers(T, r, None)
++    for x, y in zip(a, b):
++        assert np.array_equal(np.asarray(x), np.asarray(y))
++
++
++def test_true_raises_where_batching_does_not_apply():
++    psrs, wn, _, _ = setup("diag", batched=True)
++    with pytest.raises(NotBatchable):
++        wn.get_red_helpers(basis(psrs), residuals(psrs), None)
++
++
++def test_bad_option():
++    psrs = make_synth_pta(2)
++    data = PTA_Data(psrs, num_gwb_bins=4, num_irn_bins=6, linear_timing=True,
++                    marg_timing=False, dm_ref_freq=H.DM_REF_FREQ)
++    with pytest.raises(ValueError, match="batched_helpers"):
++        WhiteCov(data=data, batched_helpers="sometimes")
++
++
++def test_status_strings():
++    psrs, wn, wn_vec, _ = setup("ecorr")
++    assert wn.batched_helpers_status == "not built yet"
++    wn.get_red_helpers(basis(psrs), residuals(psrs), wn_vec)
++    assert wn.batched_helpers_status == "batched"
++    wn.batched_helpers = False
++    assert wn.batched_helpers_status.startswith("loop (batched_helpers=False")
++
++
++def test_single_frequency_fixture_is_rank_deficient_and_falls_back():
++    """make_synth_pta(toas_per_session=1) has one radio frequency: DM column = offset x const."""
++    psrs = make_synth_pta(2, toas_per_session=1)
++    data = PTA_Data(psrs, num_gwb_bins=4, num_irn_bins=6, linear_timing=True,
++                    marg_timing=True, dm_ref_freq=H.DM_REF_FREQ)
++    wn = WhiteCov(data=data, include_ecorr=False)
++    assert wn._batched_products() is None
++    assert "rank deficient" in wn.batched_helpers_status
++
++
++def test_rank_deficient_timing_model_falls_back():
++    psr = make_synth_pta(1)[0]
++    M = np.asarray(psr.Mmat)
++    bad = dataclasses.replace(psr, Mmat=np.hstack([M, M[:, :1] * 2.0]))  # a repeated column
++    data = PTA_Data([bad], num_gwb_bins=4, num_irn_bins=6, linear_timing=True,
++                    marg_timing=True, dm_ref_freq=H.DM_REF_FREQ)
++    wn = WhiteCov(data=data, include_ecorr=True)
++    with pytest.raises(NotBatchable, match="rank deficient"):
++        BatchedRedHelpers(wn)
++    assert wn._batched_products() is None
++    assert "rank deficient" in wn.batched_helpers_status
++
++
++@pytest.mark.parametrize("kind", ["ecorr", "marg-dmx"])
++def test_stabilize_matches_loop(kind):
++    psrs, wn, _, _ = setup(kind)
++    wn.stabilize = True
++    T, r = basis(psrs), residuals(psrs)
++    a, b = both_paths(wn, T, r, random_wn(wn, 6))
++    for x, y in zip(a, b):
++        assert rel(x, y) < TIGHT
++
++
++def test_runner_config_key():
++    from pathlib import Path
++    import ATLAS.runner
++    from ATLAS.runner.config import ConfigError, expand_runs, load_config, validate_run
++    tmpl = Path(ATLAS.runner.__file__).parent / "templates" / "run_config.yaml"
++    run = expand_runs(load_config(tmpl))[0]
++    assert run["white_noise"]["batched_helpers"] == "auto"
++    for ok in ("auto", True, False):
++        run["white_noise"]["batched_helpers"] = ok
++        validate_run(run, check_files=False)
++    run["white_noise"]["batched_helpers"] = "yes"
++    with pytest.raises(ConfigError, match="batched_helpers"):
++        validate_run(run, check_files=False)
++
++
++# --------------------------------------------------------------------------- #
++#  5. model_maker with sampled white noise
++# --------------------------------------------------------------------------- #
++
++@pytest.mark.parametrize("case", ["curn-margtm", "ltm"])
++def test_model_maker_vary_white_same_density(case):
++    m = H.build.__wrapped__(npsr=3, **H.CORPUS[case])   # not the cached model: its WhiteCov is changed
++    raw = jnp.concat(m.data.raw_residuals)
++    lo, hi = (jnp.asarray(x) for x in m.wn.get_prior_bounds())
++    marg = True
++    kw = dict(raw_residuals=raw, super_sig=m.rn, marg_over_non_gwb=marg, vary_white=True,
++              wn_lower_bound=lo, wn_upper_bound=hi, red_noise_basis=m.rn.get_Fmat_concat)
++    nz = 2 * m.n_gwb
++    p = dict(red_noise=m.red_params(),
++             white_noise=jnp.clip(m.wn_vec + 0.05, lo + 1e-3, hi - 1e-3),
++             z_a=jnp.asarray(np.random.default_rng(5).normal(size=(m.npsr, nz))))
++    out = {}
++    for flag in (False, True):
++        m.wn.batched_helpers = flag
++        m.rn.get_helpers = m.rn._get_helpers()      # its jitted core would keep the first trace
++        f = lambda q: log_density(model_maker, (), kw, q)[0]
++        out[flag] = (float(f(p)), jax.grad(f)(p))
++    assert m.wn.batched_helpers_status == "batched"
++    a, b = out[True][0], out[False][0]
++    assert abs(a - b) <= 1e-10 * abs(b)
++    for k in ("red_noise", "white_noise", "z_a"):
++        ga, gb = np.asarray(out[True][1][k]), np.asarray(out[False][1][k])
++        assert np.max(np.abs(ga - gb)) <= 1e-8 * max(1.0, np.max(np.abs(gb))), k
++
++
++# --------------------------------------------------------------------------- #
++#  6. Partial updates (a sampled chromatic index changes a few columns of T)
++# --------------------------------------------------------------------------- #
++
++def perturbed(T, cols, seed=0):
++    T = np.array(T)
++    rng = np.random.default_rng(seed)
++    T[:, cols] = rng.normal(size=(T.shape[0], len(cols))) * np.std(T[:, cols])
++    return jnp.asarray(T)
++
++
++@pytest.mark.parametrize("kind", ["ecorr", "no-ecorr", "marg", "marg-dmx", "marg-dmx-split",
++                                  "marg-dmx-noecorr", "no-epochs-marg"])
++@pytest.mark.parametrize("cols", [[0], [2, 5, 8], [6, 7, 8]])
++def test_partial_matches_full(kind, cols):
++    psrs, wn, _, _ = setup(kind)
++    T0, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, 7)
++    base = wn.get_red_helpers(T0, r, w)
++    T1 = perturbed(T0, cols)
++    got = wn.get_red_helpers_partial(T1, np.array(cols), base, r, w)
++    assert wn.batched_helpers_status == "batched"
++    want = wn.get_red_helpers(T1, r, w)
++    wn.batched_helpers = False
++    loop = wn.get_red_helpers_partial(T1, np.array(cols), wn.get_red_helpers(T0, r, w), r, w)
++    for x, y, z, what in zip(got, want, loop, ("TNT", "TNr", "rNr", "logdet")):
++        assert rel(x, y) < TIGHT, what
++        assert rel(x, z) < TIGHT, what
++
++
++def test_partial_gradient_matches_full():
++    psrs, wn, _, _ = setup("marg-dmx")
++    T0, r = basis(psrs), residuals(psrs)
++    w = random_wn(wn, 8)
++    cols = np.array([5, 6, 7])
++    base = wn.get_red_helpers(T0, r, w)
++    direction = perturbed(jnp.zeros_like(T0), cols, seed=3)
++
++    def f(scale, partial):
++        T = T0 + scale * direction
++        h = (wn.get_red_helpers_partial(T, cols, base, r, w) if partial
++             else wn.get_red_helpers(T, r, w))
++        return scalar(h)
++
++    gp = float(jax.jit(jax.grad(lambda s: f(s, True)))(0.3))
++    gf = float(jax.jit(jax.grad(lambda s: f(s, False)))(0.3))
++    assert abs(gp - gf) <= 1e-9 * abs(gf)
++
++
++# --------------------------------------------------------------------------- #
++#  7. Chromatic quadratic: timing projection by row chunks
++# --------------------------------------------------------------------------- #
++
++@pytest.mark.parametrize("chunk", [1, 7, 512])
++def test_cquad_projection_matches_dense(chunk, monkeypatch):
++    from ATLAS.signals.factorized.chromatic import ChromaticQuad
++    monkeypatch.setattr(ChromaticQuad, "CHUNK_ROWS", chunk)
++    psrs = make_synth_pta(3)
++    data = PTA_Data(psrs, num_gwb_bins=4, num_irn_bins=6, linear_timing=True,
++                    marg_timing=False, dm_ref_freq=H.DM_REF_FREQ)
++    cq = ChromaticQuad(data, chrom_index=4.0, project_timing=True)
++    chi = jnp.asarray([3.1, 4.4, 5.7])
++    got = np.asarray(cq.basis_from_index(chi))
++    start = 0
++    for p, U, c in zip(psrs, data.Mmat, np.asarray(chi)):
++        t = np.asarray(p.toas, float)
++        tc = t - 0.5 * (t.max() + t.min())
++        B = np.stack([np.ones_like(tc), tc, tc ** 2, np.zeros_like(tc)], 1)
++        B = B * ((H.DM_REF_FREQ / np.asarray(p.freqs)) ** c)[:, None]
++        U = np.asarray(U, float)
++        B = B - U @ (U.T @ B)
++        nrm = np.linalg.norm(B, axis=0)
++        want = np.where(nrm > 0, B / np.where(nrm > 0, nrm, 1.0), 0.0)
++        assert rel(got[start:start + len(t)], want) < 1e-10
++        start += len(t)
++    g = jax.grad(lambda x: jnp.sum(cq.basis_from_index(x) ** 3))(chi)
++    assert np.isfinite(np.asarray(g)).all()

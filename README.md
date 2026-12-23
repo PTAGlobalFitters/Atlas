@@ -203,6 +203,32 @@ leapfrog step, over TOA-length arrays, and that rebuild dominates the cost of a
 joint fit. `bench/bench_gradient.py` measures the ratio for a given
 configuration.
 
+By default (`WhiteCov(batched_helpers='auto')`, runner key
+`white_noise.batched_helpers`) the helpers are formed for all pulsars at once
+by `nMatrix/batched.py` instead of a Python loop over pulsars:
+
+- each pulsar's TOAs are padded to whole chunks of rows (zero weight), so every
+  per-pulsar Gram matrix comes from one batched matrix product and a segment sum;
+- ECORR (Sherman–Morrison per epoch) is a segment sum over the epochs of all
+  pulsars;
+- with `marg_timing=True`, timing columns with disjoint supports that contain
+  whole ECORR epochs (DMX windows: 7410 of the 8573 timing columns of NANOGrav
+  15-yr) are marginalised as infinite-prior rank-one updates by segment sums,
+  found from the design matrix rather than its labels, and the remaining dense
+  columns (≤ 25 per pulsar there) by one batched Cholesky.
+
+The products agree with the loop to rounding (`tests/test_batched_helpers.py`).
+On NANOGrav 15-yr with sampled white noise (H200, measured with a prototype
+of this code) a rebuild takes 1.3 ms
+instead of 26 ms and its gradient 3.5 ms instead of 62 ms; without DMX, 0.75 ms
+instead of 7.5 ms. The partial update used when only the chromatic-GP columns
+move (`get_red_helpers_partial`) takes the same path. `'auto'` falls back to
+the loop for fixed diagonal white noise or a rank-deficient design matrix
+(`WhiteCov.batched_helpers_status` says which); `True` insists, `False`
+always loops. `bench/bench_batched_helpers.py CONFIG` compares the two on a
+run's data, `bench/bench_chromatic.py CONFIG` breaks down a run with a sampled
+chromatic index.
+
 Three entry points consume the helpers:
 
 - `ln_likelihood_curn` marginalises all coefficients with a diagonal `φ`, i.e.
@@ -424,7 +450,8 @@ elementwise, and is intended as a gate before refactoring.
 | `data.py` | 143 | `PTA_Data`: arrays plus run configuration |
 | `model_builder.py` | 122 | `ModelBuilder`: the construction API |
 | `model.py` | 123 | `model_maker`: the NumPyro model |
-| `nMatrix/base.py` | 1192 | white-noise covariance and its solves |
+| `nMatrix/base.py` | 1470 | white-noise covariance and its solves |
+| `nMatrix/batched.py` | 431 | the helpers for all pulsars at once (`batched_helpers`) |
 | `signals/factorized/base.py` | 1518 | `Red`, `GaussianTiming`, `SuperSignal`, the likelihoods |
 | `parameterized.py` | 1623 | `φ` assembly and inversion |
 | `signals/signals_utils.py` | 565 | model-string parser, column bookkeeping, timing SVD |

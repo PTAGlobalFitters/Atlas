@@ -184,7 +184,8 @@ def build_model(run, parsed, resolved):
 
     wn_cfg = run["white_noise"]
     ecorr = {"auto": None, True: True, False: False}[wn_cfg["include_ecorr"]]
-    wn = mb.make_white_noise(stabilize_TNT=bool(wn_cfg["stabilize_TNT"]), include_ecorr=ecorr)
+    wn = mb.make_white_noise(stabilize_TNT=bool(wn_cfg["stabilize_TNT"]), include_ecorr=ecorr,
+                             batched_helpers=wn_cfg.get("batched_helpers", "auto"))
     _wn_overrides(run, wn)
     wn_lower, wn_upper = (jnp.asarray(x) for x in wn.get_prior_bounds())
     wn_vec = wn.params_dict_to_vector(noise_dict) if noise_dict is not None else None
@@ -249,6 +250,8 @@ def build_model(run, parsed, resolved):
 
     log.info("built %s: %d pulsars, %d T-matrix columns, %d red-noise parameters",
              run["run"]["name"], len(psrs), rn.nmodes, rn.model.upper_prior_lim_all.shape[0])
+    wn._batched_products()  # build it now, so the log says which path the noise products take
+    log.info("noise-weighted products: %s", wn.batched_helpers_status)
     offset = None
     if gtm_means is not None:
         if tm_model is not None:

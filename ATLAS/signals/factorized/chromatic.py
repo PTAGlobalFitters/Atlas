@@ -174,6 +174,7 @@ class ChromaticQuad:
         to ~0 are zeroed.
     """
     is_extra_block = True
+    CHUNK_ROWS = 512   # TOA rows per chunk of the timing projection
 
     def __init__(self, data, chrom_index=DEFAULT_CHROM_INDEX, log10_amp=0.0,
                  project_timing=True, name="cquad", rel_tol=1e-8):
@@ -198,10 +199,19 @@ class ChromaticQuad:
         self._ratio = jnp.asarray(data.ref_over_radio_freqs)
 
         if self.project_timing:
+            # Per-pulsar projections Q_p Q_p^T B_p as batched matrix products over
+            # row chunks (each inside one pulsar), not as an [n_toa, K, 4] array:
+            # K is the widest timing basis (hundreds of columns with DMX).
+            from ATLAS.nMatrix.batched import row_chunks
             qs = [np.asarray(U, dtype=float) for U in data.Mmat]
             kmax = max(q.shape[1] for q in qs)
-            self._Q = jnp.asarray(np.concatenate(
-                [np.pad(q, ((0, 0), (0, kmax - q.shape[1]))) for q in qs]))
+            Q = np.concatenate([np.pad(q, ((0, 0), (0, kmax - q.shape[1]))) for q in qs])
+            src, pos, chunk_psr = row_chunks([len(t) for t in data.toas], self.CHUNK_ROWS)
+            Q = np.concatenate([Q, np.zeros((1, kmax))])[src]
+            self._Qc = jnp.asarray(Q.reshape(-1, self.CHUNK_ROWS, kmax))     # [n_chunks, rows, K]
+            self._src = jnp.asarray(src)
+            self._pos = jnp.asarray(pos)
+            self._chunk_psr = jnp.asarray(chunk_psr)
 
         self.psd_function, self.psd_reparam_helper = make_irn_model(
             ridge, jnp.array([]), jnp.array([]),
@@ -213,8 +223,12 @@ class ChromaticQuad:
         B = self._T_raw * (self._ratio ** chrom_index[self._row_psr])[:, None]
         norm2_raw = seg(B ** 2)                                           # [npsr, 4]
         if self.project_timing:
-            QtB = seg(self._Q[:, :, None] * B[:, None, :])                # [npsr, K, 4]
-            B = B - jnp.einsum("nk,nkc->nc", self._Q, QtB[self._row_psr])
+            Bc = jnp.concatenate([B, jnp.zeros((1, 4), B.dtype)])[self._src]
+            Bc = Bc.reshape(self._Qc.shape[0], -1, 4)                       # [n_chunks, rows, 4]
+            QtB = jax.ops.segment_sum(jnp.einsum("crk,crj->ckj", self._Qc, Bc),
+                                      self._chunk_psr, num_segments=self.npsrs)  # [npsr, K, 4]
+            proj = jnp.einsum("crk,ckj->crj", self._Qc, QtB[self._chunk_psr])
+            B = B - proj.reshape(-1, 4)[self._pos]
         norm2 = seg(B ** 2)
         # Squared norms throughout, and the sqrt only of a guarded positive
         # value: sqrt'(0) is inf, and the padding column is exactly zero, so an

@@ -106,14 +106,18 @@ class ModelBuilder:
             data=self.data,
         )
 
-    def make_white_noise(self, stabilize_TNT = True, include_ecorr = None):
+    def make_white_noise(self, stabilize_TNT = True, include_ecorr = None,
+                         batched_helpers = 'auto'):
         """Build the white noise covariance.
 
         ``include_ecorr=None`` takes the answer from ``data.include_ecorr``,
         which PTA_Data detects from the TOA epochs; True/False overrides it.
+        ``batched_helpers`` ('auto' | True | False) chooses how the noise-weighted
+        products are formed; see :class:`ATLAS.nMatrix.base.WhiteCov`.
         """
         wn_model = WhiteCov(data=self.data, stabilize_TNT=stabilize_TNT,
-                            include_ecorr=include_ecorr)
+                            include_ecorr=include_ecorr,
+                            batched_helpers=batched_helpers)
         return wn_model
 
     def make_red_noise(self,

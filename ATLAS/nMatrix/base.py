@@ -909,7 +909,8 @@ class WhiteCov:
                 efac_prior_normal = (1., 0.25), # (mean, std)
                 log10equad_prior_bounds = (-9, -5), # (low, high)
                 log10ecorr_prior_bounds = (-9, -5), # (low, high)
-                include_ecorr = None
+                include_ecorr = None,
+                batched_helpers = 'auto',
                 ):
         """Construct a multi-pulsar white noise covariance handler.
 
@@ -948,7 +949,23 @@ class WhiteCov:
             Defaults to None, which takes the answer from ``data.include_ecorr``
             (detected from the TOA epochs by :class:`ATLAS.data.PTA_Data`) and
             falls back to True if the data object does not carry the attribute.
+        batched_helpers : {'auto', True, False}, optional
+            How ``get_red_helpers`` forms its products. ``'auto'`` (default)
+            uses :class:`ATLAS.nMatrix.batched.BatchedRedHelpers`, which treats
+            all pulsars in a fixed number of array operations and removes
+            DMX-like timing columns by segment sums, wherever it applies, and
+            the per-pulsar loop otherwise (fixed diagonal white noise, a
+            rank-deficient timing model); ``batched_helpers_status`` says
+            which. ``True`` requires the batched path (raises if it does not
+            apply); ``False`` always loops. Both give the same products to
+            rounding. The batched object is built on the first call.
         """
+        if batched_helpers not in ('auto', True, False):
+            raise ValueError("batched_helpers must be 'auto', True or False, "
+                             f"got {batched_helpers!r}")
+        self.batched_helpers = batched_helpers
+        self._batched = None
+        self._batched_reason = None
         if include_ecorr is None:
             include_ecorr = getattr(data, 'include_ecorr', None)
             if include_ecorr is None:
@@ -1078,9 +1095,41 @@ class WhiteCov:
     # Solvers
     # ------------------------------------------------------------------
 
+    def _batched_products(self):
+        """The BatchedRedHelpers for this model, or None to use the loop."""
+        if self.batched_helpers is False:
+            return None
+        if self._batched is None and self._batched_reason is None:
+            from ATLAS.nMatrix.batched import BatchedRedHelpers, NotBatchable
+            try:
+                # The first call often comes while a model is being traced (jit,
+                # grad, vmap): build the index arrays eagerly so no tracer is stored.
+                with jax.ensure_compile_time_eval():
+                    self._batched = BatchedRedHelpers(self)
+            except NotBatchable as exc:
+                if self.batched_helpers is True:
+                    raise
+                self._batched_reason = str(exc)
+        return self._batched
+
+    @property
+    def batched_helpers_status(self):
+        """'batched', 'loop (...)' with the reason, or 'not built yet'."""
+        if self.batched_helpers is False:
+            return "loop (batched_helpers=False)"
+        if self._batched is not None:
+            return "batched"
+        if self._batched_reason is not None:
+            return f"loop ({self._batched_reason})"
+        return "not built yet"
+
     def get_red_helpers(self, red_noise_basis, residuals, white_noise_params):
         """Compute both F_p^T N_p^{-1} F_p and F_p^T N_p^{-1} r_p per pulsar.
         NOTE: The F-matrix can be replaced with a T-matrix. F and T are interchangable.
+
+        With ``batched_helpers`` 'auto' or True this is computed for all pulsars at
+        once by :class:`ATLAS.nMatrix.batched.BatchedRedHelpers` (same result to
+        rounding); the per-pulsar loop below is the fallback.
 
         Appends r_p as an extra column of the right-hand side so only one
         call to solve() is needed per pulsar:
@@ -1101,6 +1150,13 @@ class WhiteCov:
         rNr: array [1]
         log_det_N: array [1]
         """
+        batched = self._batched_products()
+        if batched is not None:
+            FNF, FNr, rNr, log_det_N = batched(red_noise_basis, residuals, white_noise_params)
+            if self.stabilize:
+                FNF = stabilize_TNT(FNF, FNF.shape[-1])
+            return FNF, FNr, rNr, log_det_N
+
         N_basis = red_noise_basis.shape[1]
         residuals = jnp.reshape(residuals, (-1,))
         FNF = jnp.zeros((self.npulsars, N_basis, N_basis))
@@ -1280,6 +1336,11 @@ class WhiteCov:
             raise ValueError(f"cols out of range for a basis with {N_basis} columns")
         if np.unique(cols).size != cols.size:
             raise ValueError("cols must not repeat")
+
+        batched = self._batched_products()
+        if batched is not None:
+            return batched.partial(red_noise_basis, cols, base_helpers, residuals,
+                                   white_noise_params)
 
         wn_params_start_idx = 0
         for pidx, cov, start, end in zip(self.pulsar_idxs,
