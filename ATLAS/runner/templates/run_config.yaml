@@ -78,6 +78,8 @@ white_noise:
   vary: false                # false = fixed at data.noise_dict
   include_ecorr: auto        # auto | true | false
   stabilize_TNT: false
+  batched_helpers: auto      # auto | true | false: noise products for all pulsars at once
+                             #   (auto falls back to the per-pulsar loop where it cannot apply)
 
 frequency_bins:
   num_irn_bins: 30

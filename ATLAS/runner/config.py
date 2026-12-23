@@ -81,7 +81,8 @@ DEFAULTS = {
                       "parametrization": "klam"},
         "design_matrix": {"columns": "all", "keep_offset": True},
     },
-    "white_noise": {"vary": False, "include_ecorr": "auto", "stabilize_TNT": False},
+    "white_noise": {"vary": False, "include_ecorr": "auto", "stabilize_TNT": False,
+                    "batched_helpers": "auto"},
     "frequency_bins": {
         "num_irn_bins": 30, "num_gwb_bins": 14, "num_dm_bins": 30,
         "num_chrom_bins": 30, "num_det_bins": None, "use_pulsar_tspan": False,
@@ -507,6 +508,8 @@ def validate_run(run, check_files=True):
                         "(the stabilising shift biases ln Z)")
         if custom:
             errs.append("sampler.beta works with sampler.model: atlas only")
+    if run["white_noise"]["batched_helpers"] not in ("auto", True, False):
+        errs.append("white_noise.batched_helpers must be auto, true or false")
     iwn = smp["init_white_noise"]
     if iwn not in (None, "noise_dict"):
         errs.append("sampler.init_white_noise must be null or noise_dict")
